@@ -28,6 +28,7 @@ data/
 # Binaries
 bin/ffmpeg.exe
 bin/ffprobe.exe
+bin/yt-dlp.exe
 
 # OS and IDE files
 .DS_Store

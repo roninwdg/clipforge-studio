@@ -46,10 +46,15 @@ class PipelineRunner:
     def __init__(self) -> None:
         self.processor = VideoProcessor()
         self.db = get_db()
-        self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._active_tasks: Dict[str, Any] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Store the primary asyncio event loop."""
+        self._loop = loop
 
     def start_job(self, job_params: Dict[str, Any]) -> str:
-        """Create a job in the database and schedule its background execution."""
+        """Create a job in the database and schedule its background execution safely across threads."""
         job_id = str(uuid4())[:8]
         job_params["id"] = job_id
         job_params["status"] = "queued"
@@ -58,19 +63,37 @@ class PipelineRunner:
 
         self.db.create_job(job_params)
 
+        coro = self._execute_job(job_id, job_params)
         try:
             loop = asyncio.get_running_loop()
+            task = loop.create_task(coro)
+            self._active_tasks[job_id] = task
         except RuntimeError:
-            loop = asyncio.get_event_loop()
-        task = loop.create_task(self._execute_job(job_id, job_params))
-        self._active_tasks[job_id] = task
+            target_loop = self._loop
+            if not target_loop or not target_loop.is_running():
+                try:
+                    target_loop = asyncio.get_event_loop()
+                except RuntimeError:
+                    pass
+
+            if target_loop and target_loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(coro, target_loop)
+                self._active_tasks[job_id] = future
+            else:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                task = loop.create_task(coro)
+                self._active_tasks[job_id] = task
+
         return job_id
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel an in-flight background task if running."""
         task = self._active_tasks.get(job_id)
-        if task and not task.done():
-            task.cancel()
+        if task:
+            if hasattr(task, "cancel"):
+                task.cancel()
             self.db.update_job(job_id, {
                 "status": "failed",
                 "message": "Job cancelled by user",

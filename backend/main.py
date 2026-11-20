@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,6 +79,8 @@ async def startup_event() -> None:
     APP_SETTINGS.ensure_directories()
     # Initialize DB
     db = get_db()
+    # Link main asyncio event loop to pipeline runner
+    pipeline_runner.set_loop(asyncio.get_running_loop())
     # Pre-seed background assets asynchronously
     loop = asyncio.get_event_loop()
     loop.run_in_executor(None, AssetManager.initialize_assets)
@@ -261,6 +264,7 @@ def list_music_assets() -> List[Dict[str, Any]]:
 @app.post("/api/media/upload-video")
 async def upload_user_video(file: UploadFile = File(...)) -> Dict[str, Any]:
     """Upload user source video (MP4, MOV, WEBM) for clipping or background footage."""
+    APP_SETTINGS.user_videos_dir.mkdir(parents=True, exist_ok=True)
     filename = file.filename or "video.mp4"
     ext = Path(filename).suffix.lower()
     if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi"):
@@ -271,51 +275,58 @@ async def upload_user_video(file: UploadFile = File(...)) -> Dict[str, Any]:
     safe_name = f"{media_id}_{re.sub(r'[^a-zA-Z0-9_.-]', '', filename)}"
     dest_path = APP_SETTINGS.user_videos_dir / safe_name
 
-    with open(dest_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    # Validate file size (ensure not empty)
-    if dest_path.stat().st_size < 1024:
-        dest_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="Uploaded file is empty or corrupted.")
-
-    # Probe metadata
-    meta = get_video_metadata(dest_path)
-    thumb_path = dest_path.with_suffix(".jpg")
     try:
-        proc = VideoProcessor()
-        proc.generate_thumbnail(dest_path, thumb_path)
+        with open(dest_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+
+        # Validate file size (ensure not empty)
+        if dest_path.stat().st_size < 100:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded file is empty or corrupted.")
+
+        # Probe metadata
+        meta = get_video_metadata(dest_path)
+        thumb_path = dest_path.with_suffix(".jpg")
+        try:
+            proc = VideoProcessor()
+            proc.generate_thumbnail(dest_path, thumb_path)
+        except Exception as e:
+            logger.warning("Could not generate thumbnail for uploaded video: %s", e)
+
+        db = get_db()
+        media_data = {
+            "id": media_id,
+            "filename": safe_name,
+            "filepath": str(dest_path),
+            "media_type": "video",
+            "duration": meta.get("duration", 0.0),
+            "width": meta.get("width", 1080),
+            "height": meta.get("height", 1920),
+            "thumbnail_path": str(thumb_path) if thumb_path.exists() else "",
+        }
+        db.save_user_media(media_data)
+
+        return {
+            "success": True,
+            "id": media_id,
+            "filename": safe_name,
+            "duration": meta.get("duration", 0.0),
+            "resolution": f"{meta.get('width', 1080)}x{meta.get('height', 1920)}",
+            "preview_url": f"/api/media/preview/video/{safe_name}",
+            "thumbnail_url": f"/api/media/preview/thumb/{safe_name}",
+            "filepath": str(dest_path),
+        }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.warning("Could not generate thumbnail for uploaded video: %s", e)
-
-    db = get_db()
-    media_data = {
-        "id": media_id,
-        "filename": safe_name,
-        "filepath": str(dest_path),
-        "media_type": "video",
-        "duration": meta.get("duration", 0.0),
-        "width": meta.get("width", 1080),
-        "height": meta.get("height", 1920),
-        "thumbnail_path": str(thumb_path) if thumb_path.exists() else "",
-    }
-    db.save_user_media(media_data)
-
-    return {
-        "success": True,
-        "id": media_id,
-        "filename": safe_name,
-        "duration": meta.get("duration", 0.0),
-        "resolution": f"{meta.get('width', 1080)}x{meta.get('height', 1920)}",
-        "preview_url": f"/api/media/preview/video/{safe_name}",
-        "thumbnail_url": f"/api/media/preview/thumb/{safe_name}",
-        "filepath": str(dest_path),
-    }
+        logger.error("Failed to process video upload: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to process uploaded video: {e}")
 
 
 @app.post("/api/media/upload-audio")
 async def upload_user_audio(file: UploadFile = File(...)) -> Dict[str, Any]:
     """Upload user background music or audio (MP3, WAV, M4A, AAC)."""
+    APP_SETTINGS.user_audio_dir.mkdir(parents=True, exist_ok=True)
     filename = file.filename or "audio.mp3"
     ext = Path(filename).suffix.lower()
     if ext not in (".mp3", ".wav", ".m4a", ".aac", ".ogg"):
@@ -326,32 +337,41 @@ async def upload_user_audio(file: UploadFile = File(...)) -> Dict[str, Any]:
     safe_name = f"{media_id}_{re.sub(r'[^a-zA-Z0-9_.-]', '', filename)}"
     dest_path = APP_SETTINGS.user_audio_dir / safe_name
 
-    with open(dest_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    try:
+        with open(dest_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
 
-    from backend.tts import get_audio_duration
-    duration = get_audio_duration(dest_path)
+        from backend.tts import get_audio_duration
+        try:
+            duration = get_audio_duration(dest_path)
+        except Exception:
+            duration = 30.0
 
-    db = get_db()
-    media_data = {
-        "id": media_id,
-        "filename": safe_name,
-        "filepath": str(dest_path),
-        "media_type": "audio",
-        "duration": duration,
-        "width": 0,
-        "height": 0,
-    }
-    db.save_user_media(media_data)
+        db = get_db()
+        media_data = {
+            "id": media_id,
+            "filename": safe_name,
+            "filepath": str(dest_path),
+            "media_type": "audio",
+            "duration": duration,
+            "width": 0,
+            "height": 0,
+        }
+        db.save_user_media(media_data)
 
-    return {
-        "success": True,
-        "id": media_id,
-        "filename": safe_name,
-        "duration": duration,
-        "preview_url": f"/api/media/preview/audio/{safe_name}",
-        "filepath": str(dest_path),
-    }
+        return {
+            "success": True,
+            "id": media_id,
+            "filename": safe_name,
+            "duration": duration,
+            "preview_url": f"/api/media/preview/audio/{safe_name}",
+            "filepath": str(dest_path),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to process audio upload: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to process uploaded audio: {e}")
 
 
 @app.post("/api/media/inspect-url")
@@ -500,7 +520,7 @@ def get_vod_analysis_status(analysis_id: str) -> Dict[str, Any]:
 
 
 @app.post("/api/vod/generate-clips")
-def generate_vod_clips(req: GenerateVODClipsRequest) -> Dict[str, Any]:
+async def generate_vod_clips(req: GenerateVODClipsRequest) -> Dict[str, Any]:
     """Generate production Shorts for user-selected candidate clips."""
     db = get_db()
     analysis = db.get_vod_analysis(req.analysis_id)

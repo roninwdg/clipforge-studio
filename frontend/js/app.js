@@ -22,6 +22,31 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentAnalysisId = null;
   let vodCandidates = [];
 
+  // Robust response reader that prevents "Unexpected token 'I' / Internal Server Error" JSON parse errors
+  async function safeFetchJson(res, defaultErrorMsg = "Request failed") {
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch (_) {
+      // Non-JSON payload
+    }
+    if (!res.ok) {
+      let errMsg = "";
+      if (json) {
+        if (typeof json.detail === "string") errMsg = json.detail;
+        else if (Array.isArray(json.detail)) errMsg = json.detail.map(d => d.msg || JSON.stringify(d)).join(", ");
+        else if (json.error) errMsg = json.error;
+        else if (json.message) errMsg = json.message;
+      }
+      if (!errMsg) {
+        errMsg = text.trim() || `${defaultErrorMsg} (HTTP ${res.status})`;
+      }
+      throw new Error(errMsg);
+    }
+    return json !== null ? json : {};
+  }
+
   // DOM Elements
   const modeTabs = document.querySelectorAll(".mode-tab");
   const modeStreamerFields = document.getElementById("mode-streamer-fields");
@@ -357,12 +382,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: formData,
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Video upload failed");
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "Video upload failed");
       uploadedVodFile = data;
 
       vodDropzone.classList.add("hidden");
@@ -396,12 +416,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: formData,
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || `${type} upload failed`);
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, `${type} upload failed`);
       alert(`Success! Uploaded ${type}: ${data.filename}`);
       await loadAllMediaSources();
 
@@ -605,12 +620,7 @@ document.addEventListener("DOMContentLoaded", () => {
       vodAnalysisPct.textContent = "75%";
       vodAnalysisStage.textContent = "Scoring moments for entertainment & payoffs...";
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Analysis failed");
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "VOD Analysis failed");
       currentAnalysisId = data.analysis_id;
       vodCandidates = data.candidates || [];
 
@@ -757,12 +767,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }),
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Failed to generate clips");
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "Failed to generate clips");
       const firstJob = data.created_jobs[0];
       if (firstJob) {
         activeJobId = firstJob.job_id;
@@ -845,12 +850,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(payload),
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Failed to create job");
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "Failed to create job");
       activeJobId = data.job_id;
       showJobMonitor(activeJobId, "Job queued in processing engine...");
     } catch (e) {
@@ -985,12 +985,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(payload),
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail || "Failed to publish video");
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "Failed to publish video");
       btnPublishNow.innerHTML = `<span class="material-icons-round">check_circle</span> Published Successfully!`;
       alert(`Success! Video published to YouTube: ${data.video_url}`);
 
@@ -1216,12 +1211,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri }),
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.detail);
-      }
-
-      const data = await res.json();
+      const data = await safeFetchJson(res, "Failed to get auth URL");
       sessionStorage.setItem("yt_client_id", clientId);
       sessionStorage.setItem("yt_client_secret", clientSecret);
       if (data.state) sessionStorage.setItem("yt_oauth_state", data.state);
@@ -1261,19 +1251,15 @@ document.addEventListener("DOMContentLoaded", () => {
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        alert(`YouTube Channel connected: ${data.details.channel_title}!`);
-        sessionStorage.removeItem("yt_client_id");
-        sessionStorage.removeItem("yt_client_secret");
-        sessionStorage.removeItem("yt_oauth_state");
-        sessionStorage.removeItem("yt_code_verifier");
-        checkSystemAndChannelStatus();
-      } else {
-        const err = await res.json();
-        alert(`OAuth error: ${err.detail}`);
-      }
+      const data = await safeFetchJson(res, "OAuth exchange failed");
+      alert(`YouTube Channel connected: ${data.details.channel_title}!`);
+      sessionStorage.removeItem("yt_client_id");
+      sessionStorage.removeItem("yt_client_secret");
+      sessionStorage.removeItem("yt_oauth_state");
+      sessionStorage.removeItem("yt_code_verifier");
+      checkSystemAndChannelStatus();
     } catch (e) {
+      alert(`OAuth error: ${e.message}`);
       console.warn("Callback handling error:", e);
     }
   }

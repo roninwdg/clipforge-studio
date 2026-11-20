@@ -59,6 +59,32 @@ def find_ffmpeg() -> str:
 FFMPEG_EXECUTABLE: str = find_ffmpeg()
 
 
+def find_ytdlp() -> Optional[str]:
+    """
+    Locate a functional yt-dlp executable:
+    1. Environment variable YTDLP_PATH
+    2. Bundled ClipForge/bin/yt-dlp.exe (latest patched build)
+    3. System PATH
+    """
+    env_path = os.environ.get("YTDLP_PATH")
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
+    local_exe_name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+    local_bin = PROJECT_ROOT / "bin" / local_exe_name
+    if local_bin.is_file():
+        return str(local_bin)
+
+    system_which = shutil.which("yt-dlp")
+    if system_which:
+        return system_which
+
+    return None
+
+
+YTDLP_EXECUTABLE: Optional[str] = find_ytdlp()
+
+
 # ---------------------------------------------------------------------------
 # Quality / Resolution presets (Strict 9:16 for YouTube Shorts)
 # ---------------------------------------------------------------------------

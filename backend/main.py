@@ -277,7 +277,11 @@ async def upload_user_video(file: UploadFile = File(...)) -> Dict[str, Any]:
 
     try:
         with open(dest_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
 
         # Validate file size (ensure not empty)
         if dest_path.stat().st_size < 100:
@@ -339,7 +343,11 @@ async def upload_user_audio(file: UploadFile = File(...)) -> Dict[str, Any]:
 
     try:
         with open(dest_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
 
         from backend.tts import get_audio_duration
         try:
@@ -571,19 +579,22 @@ async def upload_asset(
     asset_type: str = Query(..., regex="^(background|music)$"),
 ):
     """Upload custom footage or background audio."""
-    if asset_type == "background":
-        dest_dir = APP_SETTINGS.bg_video_dir
-    else:
-        dest_dir = APP_SETTINGS.music_dir
+    dest_dir = APP_SETTINGS.bg_video_dir if asset_type == "background" else APP_SETTINGS.music_dir
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = file.filename or ("footage.mp4" if asset_type == "background" else "music.mp3")
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "", raw_name)
+    dest_path = dest_dir / safe_name
 
-    dest_path = dest_dir / file.filename
     with open(dest_path, "wb") as f:
-        content = await file.read()
-        f.write(content)
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
 
     return {
         "success": True,
-        "filename": file.filename,
+        "filename": safe_name,
         "asset_type": asset_type,
         "path": str(dest_path),
     }

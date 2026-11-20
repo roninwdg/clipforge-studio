@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ClipForge Studio — AI Video Clipping & YouTube Shorts Platform</title>
+  <link rel="stylesheet" href="/css/styles.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Noto+Sans:wght@700;900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/icon?family=Material+Icons+Round" rel="stylesheet">
+</head>
+<body>
+  <!-- Header -->
+  <header class="app-header">
+    <div class="header-container">
+      <div class="logo-group">
+        <div class="logo-icon">🎬</div>
+        <div class="logo-text">
+          <span class="brand-title">ClipForge <span class="brand-ver">STUDIO</span></span>
+          <span class="brand-badge">AI VIDEO ENGINE</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <!-- Channel Connection Status Pill -->
+        <button id="yt-status-pill" class="channel-pill disconnected" title="YouTube Channel Status">
+          <span class="dot"></span>
+          <span id="yt-channel-name">YouTube: Disconnected</span>
+        </button>
+
+        <!-- Fast Test Mode Button -->
+        <button id="btn-quick-test" class="btn btn-secondary btn-sm" title="Generate an instant sample video">
+          <span class="material-icons-round">science</span>
+          <span>Test Pipeline</span>
+        </button>
+
+        <!-- Settings Button -->
+        <button id="btn-open-settings" class="btn btn-icon" title="Settings & API Keys">
+          <span class="material-icons-round">settings</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Container -->
+  <main class="main-container">
+    
+    <!-- Top Hero / Banner -->
+    <section class="hero-banner">
+      <h1 class="hero-title">AI Video Clipping & <span class="gradient-text">YouTube Shorts</span> Studio</h1>
+      <p class="hero-desc">
+        Complete control over your video & audio sources. Let AI analyze long-form streams to find the most entertaining moments, auto-format to 9:16 vertical, burn animated subtitles, and publish directly to YouTube.
+      </p>
+    </section>
+
+    <!-- Studio Grid: Creator Form on Left, Live Monitor & Preview on Right -->
+    <div class="studio-grid">
+      
+      <!-- Left Column: Creator Studio -->
+      <div class="studio-card">
+        
+        <!-- Mode Tabs -->
+        <div class="mode-tabs">
+          <button type="button" class="mode-tab active" data-mode="streamer">
+            <span class="material-icons-round">smart_toy</span>
+            <span>AI Stream Clipper</span>
+          </button>
+          <button type="button" class="mode-tab" data-mode="reddit">
+            <span class="material-icons-round">forum</span>
+            <span>Reddit Stories</span>
+          </button>
+          <button type="button" class="mode-tab" data-mode="parkour">
+            <span class="material-icons-round">sports_esports</span>
+            <span>Parkour & Gameplay</span>
+          </button>
+        </div>
+
+        <form id="generator-form">
+          
+          <!-- Mode A Input: AI Stream Clipper & VOD Analysis -->
+          <div id="mode-streamer-fields" class="mode-fields">
+            <label class="form-label">Stream / VOD Source (Full User Control)</label>
+            
+            <div class="source-toggle">
+              <button type="button" class="source-toggle-btn active" id="toggle-vod-upload">
+                <span class="material-icons-round">file_upload</span>
+                <span>Upload MP4 VOD</span>
+              </button>
+              <button type="button" class="source-toggle-btn" id="toggle-vod-url">
+                <span class="material-icons-round">link</span>
+                <span>YouTube VOD URL</span>
+              </button>
+            </div>
+
+            <!-- Upload MP4 Zone -->
+            <div id="vod-upload-section">
+              <input type="file" id="vod-file-input" accept="video/mp4,video/quicktime,video/webm" style="display: none;">
+              <div class="upload-dropzone" id="vod-dropzone">
+                <span class="material-icons-round upload-icon">cloud_upload</span>
+                <span class="upload-text">Click or drag & drop long VOD recording</span>
+                <span class="upload-sub">Supports MP4, MOV, WEBM up to 2GB</span>
+              </div>
+              <div id="vod-file-chip" class="file-chip hidden">
+                <div class="file-chip-info">
+                  <span class="material-icons-round text-accent">movie</span>
+                  <span id="vod-filename-label">vod_recording.mp4</span>
+                  <span id="vod-meta-label" class="text-dim">(0:00)</span>
+                </div>
+                <button type="button" id="btn-remove-vod-file" class="file-chip-remove" title="Remove">&times;</button>
+              </div>
+            </div>
+
+            <!-- YouTube VOD URL Zone -->
+            <div id="vod-url-section" class="hidden">
+              <div class="input-with-button">
+                <input type="text" id="streamer-url" class="form-input" placeholder="https://www.youtube.com/watch?v=...">
+                <button type="button" id="btn-inspect-url" class="btn btn-secondary btn-sm">Inspect</button>
+                <button type="button" id="btn-paste-url" class="btn btn-secondary btn-sm">Paste</button>
+              </div>
+              <!-- URL inspection result card -->
+              <div id="url-inspect-result" class="inspect-info-card hidden">
+                <img id="inspect-thumb-img" class="inspect-thumb" src="" alt="Thumbnail">
+                <div class="inspect-meta">
+                  <div id="inspect-title-label" class="inspect-title">Title</div>
+                  <div id="inspect-channel-label" class="inspect-desc">Channel</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- VOD Analysis Trigger -->
+            <div style="margin-top: 1rem;">
+              <button type="button" id="btn-analyze-vod" class="btn btn-secondary btn-block">
+                <span class="material-icons-round">auto_awesome</span>
+                <span>Analyze Full VOD for Entertaining Moments</span>
+              </button>
+            </div>
+
+            <!-- Live VOD Analysis Progress -->
+            <div id="vod-analysis-card" class="hidden" style="margin-top: 1rem; background: var(--bg-card); padding: 0.85rem; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
+              <div style="display: flex; justify-content: space-between; font-size: 0.8rem; margin-bottom: 0.35rem;">
+                <span id="vod-analysis-stage">Analyzing speech & audio energy...</span>
+                <span id="vod-analysis-pct">30%</span>
+              </div>
+              <div class="progress-bar">
+                <div id="vod-analysis-fill" class="progress-fill" style="width: 30%;"></div>
+              </div>
+            </div>
+
+            <!-- Candidate Moments Gallery -->
+            <div id="vod-candidates-section" class="hidden">
+              <div class="vod-section-header">
+                <div>
+                  <strong>AI Selected Moments</strong>
+                  <span id="vod-candidates-count" class="badge badge-accent">0 moments</span>
+                </div>
+                <div style="display: flex; gap: 0.5rem;">
+                  <button type="button" id="btn-select-all-cands" class="btn btn-secondary btn-xs">Select All</button>
+                  <button type="button" id="btn-deselect-all-cands" class="btn btn-secondary btn-xs">Clear</button>
+                </div>
+              </div>
+
+              <div id="vod-candidates-list" class="vod-candidates-list">
+                <!-- Dynamically populated candidate cards -->
+              </div>
+
+              <div style="margin-top: 0.85rem;">
+                <button type="button" id="btn-generate-selected" class="btn btn-primary btn-block">
+                  <span class="material-icons-round">movie_creation</span>
+                  <span>Produce Selected Shorts (1080x1920)</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Manual Trimming Fallback -->
+            <div class="grid-2" style="margin-top: 1rem;">
+              <div class="form-group">
+                <label class="form-label">Manual Start (Optional, sec)</label>
+                <input type="number" id="streamer-start" class="form-input" placeholder="e.g. 15.0" min="0" step="0.5">
+              </div>
+              <div class="form-group">
+                <label class="form-label">Manual End (Optional, sec)</label>
+                <input type="number" id="streamer-end" class="form-input" placeholder="e.g. 45.0" min="1" step="0.5">
+              </div>
+            </div>
+
+            <!-- Mandatory Copyright / License affirmation -->
+            <div class="license-box">
+              <label class="checkbox-label">
+                <input type="checkbox" id="streamer-license" checked>
+                <span>
+                  <strong>Legal Affirmation:</strong> I certify that I own, have received express permission to use, or have a valid fair-use legal basis to reframe and distribute this footage.
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Mode C Input: Reddit Stories -->
+          <div id="mode-reddit-fields" class="mode-fields hidden">
+            <div class="form-group">
+              <label class="form-label">Story Source or Custom Script</label>
+              <textarea id="reddit-custom-prompt" class="form-input" rows="3" placeholder="Paste your own complete story, or enter a prompt like 'Flight upgrade drama'"></textarea>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label">Or Pick Popular Subreddit Source</label>
+              <select id="reddit-subreddit" class="form-select">
+                <option value="AskReddit">r/AskReddit (Popular Dilemmas)</option>
+                <option value="tifu">r/TIFU (Today I Messed Up)</option>
+                <option value="MaliciousCompliance">r/MaliciousCompliance</option>
+                <option value="MildlyInteresting">r/MildlyInteresting</option>
+                <option value="OriginalFiction">Original Fictional Story Mode</option>
+              </select>
+            </div>
+
+            <!-- User-Controlled Background Video -->
+            <div class="form-group">
+              <div class="label-with-badge">
+                <label class="form-label">Background Video (User Controlled)</label>
+                <button type="button" id="btn-upload-reddit-bg" class="btn btn-secondary btn-xs">+ Upload MP4</button>
+                <input type="file" id="reddit-bg-file-input" accept="video/mp4,video/quicktime,video/webm" style="display: none;">
+              </div>
+              <select id="reddit-bg-select" class="form-select">
+                <option value="satisfying_neon_flow.mp4">Satisfying Neon Flow (1080x1920 Clean Canvas)</option>
+                <option value="cyber_grid.mp4">Cyber Grid Motion (1080x1920 Clean Canvas)</option>
+              </select>
+              <small class="form-hint">Selected video loops seamlessly throughout the entire story. Never black.</small>
+            </div>
+
+            <!-- User-Controlled Music -->
+            <div class="form-group">
+              <div class="label-with-badge">
+                <label class="form-label">Background Audio (User Controlled)</label>
+                <button type="button" id="btn-upload-reddit-music" class="btn btn-secondary btn-xs">+ Upload Audio</button>
+                <input type="file" id="reddit-music-file-input" accept="audio/*" style="display: none;">
+              </div>
+              <select id="reddit-music-select" class="form-select">
+                <option value="chill_ambient.aac">Chill Ambient (Royalty-Free)</option>
+                <option value="upbeat_pulse.aac">Upbeat Pulse (Royalty-Free)</option>
+                <option value="none">No Music (Speech Only)</option>
+              </select>
+            </div>
+
+            <div class="license-box">
+              <span class="material-icons-round license-icon">verified_user</span>
+              <span>Stories are automatically scrubbed of personal details and narrated with your chosen neural voice.</span>
+            </div>
+          </div>
+
+          <!-- Mode B Input: Parkour / Gameplay Footage -->
+          <div id="mode-parkour-fields" class="mode-fields hidden">
+            <!-- User Controlled Video Footage -->
+            <div class="form-group">
+              <div class="label-with-badge">
+                <label class="form-label">Parkour / Gameplay Footage (User Controlled)</label>
+                <button type="button" id="btn-upload-parkour-bg" class="btn btn-secondary btn-xs">+ Upload Parkour MP4</button>
+                <input type="file" id="parkour-bg-file-input" accept="video/mp4,video/quicktime,video/webm" style="display: none;">
+              </div>
+              <select id="parkour-bg-select" class="form-select">
+                <option value="satisfying_neon_flow.mp4">Satisfying Neon Flow (1080x1920 Canvas)</option>
+                <option value="cyber_grid.mp4">Cyber Grid Motion (1080x1920 Canvas)</option>
+              </select>
+              <small class="form-hint">The actual uploaded footage is visible and properly formatted in 1080x1920.</small>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label">Script Topic or Narration Theme</label>
+              <input type="text" id="parkour-topic" class="form-input" placeholder="e.g. Mind-Blowing Science Facts, Dark Psychology, Daily Stoicism">
+              <div class="quick-tags">
+                <button type="button" class="tag-pill" data-topic="Amazing Mind-Blowing Facts">Mind-Blowing Facts</button>
+                <button type="button" class="tag-pill" data-topic="Unbelievable History Facts">History</button>
+                <button type="button" class="tag-pill" data-topic="Morning Motivational Boost">Motivation</button>
+                <button type="button" class="tag-pill" data-topic="Psychology Life Hacks">Psychology</button>
+              </div>
+            </div>
+
+            <!-- User Controlled Audio -->
+            <div class="form-group">
+              <div class="label-with-badge">
+                <label class="form-label">Background Audio Track</label>
+                <button type="button" id="btn-upload-parkour-music" class="btn btn-secondary btn-xs">+ Upload Audio</button>
+                <input type="file" id="parkour-music-file-input" accept="audio/*" style="display: none;">
+              </div>
+              <select id="parkour-music-select" class="form-select">
+                <option value="chill_ambient.aac">Chill Ambient (Royalty-Free)</option>
+                <option value="upbeat_pulse.aac">Upbeat Pulse (Royalty-Free)</option>
+                <option value="none">No Music (Speech Only)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Shared Configuration Section -->
+          <div class="config-divider">
+            <span>Video & Narration Settings</span>
+          </div>
+
+          <!-- Video Duration Pills -->
+          <div class="form-group">
+            <label class="form-label">Target Duration</label>
+            <div class="pills-selector" id="duration-pills">
+              <button type="button" class="pill-btn" data-val="15">15s</button>
+              <button type="button" class="pill-btn active" data-val="30">30s (Sweet Spot)</button>
+              <button type="button" class="pill-btn" data-val="45">45s</button>
+              <button type="button" class="pill-btn" data-val="60">60s (Max)</button>
+            </div>
+          </div>
+
+          <!-- AI Voice Selector -->
+          <div class="form-group">
+            <div class="label-with-badge">
+              <label class="form-label">Narration Voice</label>
+              <span class="badge badge-accent" id="voice-source-badge">Free Neural & ElevenLabs</span>
+            </div>
+            <select id="voice-select" class="form-select">
+              <option value="en-US-ChristopherNeural">Christopher (Deep, Authoritative - Free)</option>
+              <option value="en-US-JennyNeural">Jenny (Energetic & Modern - Free)</option>
+              <option value="en-US-GuyNeural">Guy (Casual & Relatable - Free)</option>
+              <option value="en-US-EricNeural">Eric (Warm & Motivational - Free)</option>
+              <option value="en-GB-SoniaNeural">Sonia (Polished British - Free)</option>
+              <option value="none">No Narration (Original Video Audio Only)</option>
+            </select>
+          </div>
+
+          <!-- Caption Style Presets -->
+          <div class="form-group">
+            <label class="form-label">Animated Subtitle Preset (YouTube Shorts Safe-Zone)</label>
+            <div class="caption-presets" id="caption-presets">
+              <div class="caption-card active" data-style="mrbeast">
+                <div class="cap-sample cap-mrbeast">MRBEAST YELLOW</div>
+                <span class="cap-name">Yellow Pop</span>
+              </div>
+              <div class="caption-card" data-style="bold_white">
+                <div class="cap-sample cap-bold">BOLD WHITE</div>
+                <span class="cap-name">Modern Clean</span>
+              </div>
+              <div class="caption-card" data-style="cyberpunk">
+                <div class="cap-sample cap-cyber">CYBER NEON</div>
+                <span class="cap-name">Cyberpunk</span>
+              </div>
+              <div class="caption-card" data-style="boxed">
+                <div class="cap-sample cap-boxed">BOXED TEXT</div>
+                <span class="cap-name">Minimal Box</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Publishing Privacy -->
+          <div class="form-group">
+            <label class="form-label">Publishing Privacy</label>
+            <select id="privacy-select" class="form-select">
+              <option value="private" selected>Private (Recommended for Review)</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="public">Public</option>
+            </select>
+          </div>
+
+          <!-- Auto Publish Switch -->
+          <div class="form-group switch-group">
+            <label class="switch">
+              <input type="checkbox" id="auto-publish-toggle">
+              <span class="slider round"></span>
+            </label>
+            <div class="switch-text">
+              <strong>Auto-publish to YouTube</strong>
+              <span>Automatically upload to channel when rendering completes.</span>
+            </div>
+          </div>
+
+          <!-- Submit Button -->
+          <button type="submit" id="btn-generate" class="btn btn-primary btn-block btn-lg">
+            <span class="material-icons-round">bolt</span>
+            <span>Generate YouTube Short</span>
+          </button>
+        </form>
+      </div>
+        </form>
+
+      </div>
+
+      <!-- Right Column: Live Progress & Video Preview -->
+      <div class="preview-column">
+        
+        <!-- Live Job Monitor Card -->
+        <div id="job-monitor-card" class="monitor-card hidden">
+          <div class="monitor-header">
+            <div class="status-indicator">
+              <span class="pulsing-dot"></span>
+              <span id="job-stage-label" class="stage-label">Processing...</span>
+            </div>
+            <button type="button" id="btn-cancel-job" class="btn btn-danger btn-xs">Cancel</button>
+          </div>
+          <div class="progress-bar-track">
+            <div id="job-progress-fill" class="progress-bar-fill" style="width: 0%;"></div>
+          </div>
+          <div class="monitor-footer">
+            <span id="job-detail-msg" class="monitor-msg">Initializing pipeline...</span>
+            <span id="job-pct-label" class="monitor-pct">0%</span>
+          </div>
+        </div>
+
+        <!-- Video Preview Phone Chassis -->
+        <div id="preview-chassis" class="phone-frame">
+          <div class="phone-screen">
+            <video id="player-video" playsinline controls preload="metadata" poster="">
+              <source id="video-source" src="" type="video/mp4">
+              Your browser does not support vertical video playback.
+            </video>
+            <div id="player-placeholder" class="placeholder-overlay">
+              <span class="material-icons-round play-icon">smart_display</span>
+              <p>Your finished Short will appear here with synchronized captions.</p>
+              <button type="button" id="btn-sample-now" class="btn btn-secondary btn-sm">Try Sample Short</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Metadata & Publishing Action Card -->
+        <div id="metadata-editor-card" class="metadata-card hidden">
+          <h3 class="card-title">Generated YouTube Metadata</h3>
+          
+          <div class="form-group">
+            <label class="form-label">Title</label>
+            <input type="text" id="meta-title" class="form-input">
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Description & Hashtags</label>
+            <textarea id="meta-desc" class="form-textarea" rows="4"></textarea>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Tags</label>
+            <input type="text" id="meta-tags" class="form-input">
+          </div>
+
+          <div class="preview-actions">
+            <button type="button" id="btn-publish-now" class="btn btn-success btn-block">
+              <span class="material-icons-round">cloud_upload</span>
+              <span>Publish to YouTube Channel</span>
+            </button>
+            <a id="btn-download-video" href="#" download class="btn btn-secondary btn-block">
+              <span class="material-icons-round">download</span>
+              <span>Download MP4</span>
+            </a>
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+    <!-- History Tables (Jobs & YouTube Uploads) -->
+    <section class="history-section">
+      <div class="history-tabs">
+        <button class="hist-tab active" data-tab="jobs">Recent Jobs</button>
+        <button class="hist-tab" data-tab="uploads">YouTube Uploads History</button>
+      </div>
+
+      <!-- Jobs Table -->
+      <div id="tab-jobs-view" class="history-view">
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Mode</th>
+                <th>Title / Script</th>
+                <th>Duration</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-tbody">
+              <tr>
+                <td colspan="7" class="text-center text-muted">No jobs generated yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Uploads Table -->
+      <div id="tab-uploads-view" class="history-view hidden">
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Upload ID</th>
+                <th>Job ID</th>
+                <th>Video Title</th>
+                <th>Privacy</th>
+                <th>Status</th>
+                <th>Uploaded At</th>
+                <th>YouTube Link</th>
+              </tr>
+            </thead>
+            <tbody id="uploads-tbody">
+              <tr>
+                <td colspan="7" class="text-center text-muted">No YouTube uploads recorded yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="material-icons-round icon">settings</span>
+          <h2 class="modal-title">Settings & API Credentials</h2>
+        </div>
+        <button type="button" id="btn-close-settings" class="modal-close">&times;</button>
+      </div>
+      
+      <div class="modal-body">
+        
+        <!-- YouTube OAuth Section -->
+        <div class="settings-section">
+          <h3 class="section-heading">YouTube Data API v3 (OAuth 2.0)</h3>
+          <p class="section-desc">Connect your Google Cloud OAuth credentials to allow automatic uploads.</p>
+          
+          <div class="form-group">
+            <label class="form-label">Google OAuth Client ID</label>
+            <input type="text" id="setting-yt-client-id" class="form-input" placeholder="*.apps.googleusercontent.com">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Google OAuth Client Secret</label>
+            <input type="password" id="setting-yt-client-secret" class="form-input" placeholder="GOCSPX-...">
+          </div>
+          <div class="oauth-connect-row" style="flex-wrap: wrap; gap: 0.5rem;">
+            <button type="button" id="btn-connect-yt" class="btn btn-primary">
+              <span class="material-icons-round">link</span>
+              <span>Authorize / Reconnect</span>
+            </button>
+            <button type="button" id="btn-test-yt" class="btn btn-secondary">
+              <span class="material-icons-round">sync</span>
+              <span>Test Connection</span>
+            </button>
+            <span id="setting-yt-status" class="status-text text-muted" style="width: 100%; margin-top: 4px;">Not connected</span>
+          </div>
+        </div>
+
+        <!-- ElevenLabs API Section -->
+        <div class="settings-section">
+          <h3 class="section-heading">ElevenLabs Text-to-Speech (Optional)</h3>
+          <p class="section-desc">If left empty, the system automatically uses 100% free high-quality neural voices.</p>
+          
+          <div class="form-group">
+            <label class="form-label">ElevenLabs API Key</label>
+            <input type="password" id="setting-elevenlabs-key" class="form-input" placeholder="xi-api-key">
+          </div>
+        </div>
+
+        <!-- LLM Script Generator Section -->
+        <div class="settings-section">
+          <h3 class="section-heading">AI Script & Metadata Generator (LLM)</h3>
+          <p class="section-desc">Choose your AI provider. Built-in offline generation is free and requires no key.</p>
+          
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label">Provider</label>
+              <select id="setting-llm-provider" class="form-select">
+                <option value="gemini">Google Gemini (Recommended / Free Tier)</option>
+                <option value="openai">OpenAI (gpt-4o-mini)</option>
+                <option value="offline">Offline Built-in (100% Free / No Key)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">LLM API Key</label>
+              <input type="password" id="setting-llm-key" class="form-input" placeholder="AIza... or sk-...">
+            </div>
+          </div>
+        </div>
+
+        <!-- Channel Quota & Upload Defaults -->
+        <div class="settings-section">
+          <h3 class="section-heading">Upload Limits & Privacy Defaults</h3>
+          
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label">Daily Upload Limit</label>
+              <input type="number" id="setting-daily-limit" class="form-input" value="5" min="1" max="50">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Default Privacy</label>
+              <select id="setting-default-privacy" class="form-select">
+                <option value="private">Private</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/app.js?v=20261120_clipforge"></script>
+</body>
+</html>

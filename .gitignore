@@ -1,0 +1,38 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment and secrets
+.env
+*.env
+.venv/
+venv/
+ENV/
+env/
+
+# Data and user generated media
+data/
+*.mp4
+*.mp3
+*.aac
+*.ass
+*.srt
+*.vtt
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Binaries
+bin/ffmpeg.exe
+bin/ffprobe.exe
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

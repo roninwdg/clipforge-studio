@@ -28,7 +28,7 @@ async def _to_thread(func, *args, **kwargs):
     import functools
     return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
 
-from backend.ai_metadata import generate_metadata, generate_script
+from backend.ai_metadata import format_shorts_title, generate_metadata, generate_script
 from backend.assets_manager import AssetManager
 from backend.config import APP_SETTINGS, get_db
 from backend.downloader import download_video, validate_url
@@ -141,6 +141,7 @@ class PipelineRunner:
                         tags=job_data.get("tags", ""),
                         privacy_status=job_data.get("privacy_status", "private"),
                         progress_callback=lambda p, m: update_progress(0.92 + (p * 0.08), m),
+                        publish_at=params.get("publish_at"),
                     )
                 else:
                     update_progress(1.0, "Ready for review (Auto-publish skipped: YouTube not connected or limit reached)", status="ready_for_review")
@@ -159,6 +160,94 @@ class PipelineRunner:
             })
         finally:
             self._active_tasks.pop(job_id, None)
+            if params.get("opening_sticker_one_time") and params.get("opening_sticker_id"):
+                try:
+                    temp_stk = APP_SETTINGS.temp_opening_stickers_dir / Path(str(params["opening_sticker_id"])).name
+                    if temp_stk.exists() and temp_stk.is_file():
+                        temp_stk.unlink()
+                except Exception as cleanup_err:
+                    logger.warning("Could not delete one-time opening sticker: %s", cleanup_err)
+
+    def _resolve_meme_overlays(
+        self, params: Dict[str, Any], prompt_text: str = ""
+    ) -> Tuple[Optional[Path], float, float, str, Optional[Path], float]:
+        """Resolve meme sticker image and sound effect paths with smart auto-detection."""
+        sticker_id = params.get("sticker_id") or ""
+        sfx_id = params.get("sfx_id") or ""
+        enable_sticker = params.get("enable_sticker", False)
+
+        # Only use sticker if enabled and an uploaded sticker is selected
+        sticker_path = AssetManager.get_sticker_path(sticker_id) if (enable_sticker and sticker_id and sticker_id not in ("none", "null", "")) else None
+        sfx_path = AssetManager.get_sfx_path(sfx_id) if (enable_sticker or sfx_id) and sfx_id not in ("none", "null", "") else None
+
+        timing_mode = params.get("sticker_timing", "beginning")
+        if timing_mode == "beginning":
+            stk_start = 0.0
+            stk_dur = 1.5
+        elif timing_mode == "first_5s":
+            stk_start = 0.0
+            stk_dur = 5.0
+        else:
+            stk_start = float(params.get("sticker_start", 0.0))
+            stk_dur = float(params.get("sticker_duration", 1.4))
+
+        stk_pos = params.get("sticker_position", "top_center")
+        sfx_vol = float(params.get("sfx_volume", 1.0))
+
+        return sticker_path, stk_start, stk_dur, stk_pos, sfx_path, sfx_vol
+
+    def _resolve_meme_reactions(
+        self,
+        params: Dict[str, Any],
+        words: Optional[List[WordTimestamp]] = None,
+        target_duration: float = 30.0,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Plan sentence-ending or custom meme reactions and sound effects."""
+        from backend.sentence_editor import plan_sentence_reactions
+
+        enable_sticker = bool(params.get("enable_sticker", False))
+        enable_sfx = bool(params.get("enable_sfx", True))
+        sticker_id = params.get("sticker_id") or ""
+        sfx_id = params.get("sfx_id") or ""
+        timing_mode = params.get("sticker_timing", "sentence_ending" if (words and enable_sticker) else "beginning")
+        sticker_cycle = bool(params.get("sticker_cycle", True))
+        sticker_duration = float(params.get("sticker_duration", 1.4 if "sentence" in timing_mode else 1.5))
+        sticker_position = params.get("sticker_position", "top_center")
+        sticker_size = int(params.get("sticker_size", 480))
+        sfx_category = params.get("sfx_category", "viral")
+        sfx_cycle = bool(params.get("sfx_cycle", True))
+        sfx_volume = float(params.get("sfx_volume", 1.0))
+
+        enable_opening_sticker = bool(params.get("enable_opening_sticker", False))
+        opening_sticker_id = params.get("opening_sticker_id") or ""
+        opening_sticker_path = (
+            AssetManager.get_opening_sticker_path(opening_sticker_id)
+            if (enable_opening_sticker and opening_sticker_id)
+            else None
+        )
+        opening_sticker_duration = float(params.get("opening_sticker_duration", 1.0))
+        opening_sticker_position = params.get("opening_sticker_position", sticker_position)
+
+        stickers, sfx_cues = plan_sentence_reactions(
+            words=words or [],
+            target_duration=target_duration,
+            timing_mode=timing_mode,
+            selected_sticker_id=sticker_id,
+            sticker_cycle=sticker_cycle,
+            sticker_duration=sticker_duration,
+            sticker_position=sticker_position,
+            sticker_size=sticker_size,
+            selected_sfx_id=sfx_id,
+            sfx_category=sfx_category,
+            sfx_cycle=sfx_cycle,
+            sfx_volume=sfx_volume,
+            enable_sticker=enable_sticker,
+            enable_sfx=enable_sfx,
+            opening_sticker_path=opening_sticker_path,
+            opening_sticker_duration=opening_sticker_duration,
+            opening_sticker_position=opening_sticker_position,
+        )
+        return stickers, sfx_cues
 
     # -----------------------------------------------------------------------
     # Mode A: Streamer Clips & VOD Highlights
@@ -176,6 +265,18 @@ class PipelineRunner:
         if not license_ok:
             raise ValueError("You must confirm permission or valid licensing to reuse the source video.")
 
+        # Determine clip boundaries before downloading so section-download can download only the slice
+        manual_start = params.get("manual_start")
+        manual_end = params.get("manual_end")
+        target_duration = int(params.get("target_duration", 30))
+
+        if manual_start is not None and manual_end is not None and float(manual_end) > float(manual_start):
+            req_start_sec = float(manual_start)
+            req_end_sec = float(manual_end)
+        else:
+            req_start_sec = 0.0
+            req_end_sec = float(target_duration or 30)
+
         # Determine video path (User upload takes precedence over URL)
         if source_file:
             progress(0.1, "Loading user-uploaded source video...", "processing")
@@ -189,14 +290,31 @@ class PipelineRunner:
                     raise FileNotFoundError(f"Uploaded source video not found: {source_file}")
             source_title = params.get("title") or video_path.stem.replace("_", " ").title()
             attribution_text = "User Uploaded Source Video"
+            clip_start_sec = req_start_sec
+            clip_end_sec = req_end_sec
         elif source_url:
             if not validate_url(source_url):
                 raise ValueError(f"Invalid YouTube URL: {source_url}. Please paste a valid link or upload an MP4 directly.")
-            progress(0.1, "Downloading source video with yt-dlp...", "downloading")
-            dl_info = await _to_thread(download_video, source_url)
+            progress(0.1, f"Downloading clip section ({req_start_sec:.0f}s - {req_end_sec:.0f}s) with yt-dlp...", "downloading")
+            dl_info = await _to_thread(
+                download_video,
+                source_url,
+                None,
+                job_id,
+                req_start_sec,
+                req_end_sec,
+                lambda p, m: progress(0.1 + (p * 0.25), m, "downloading"),
+            )
             video_path = Path(dl_info["file_path"])
-            source_title = dl_info.get("title", "Streamer Highlight")
+            source_title = params.get("title") or dl_info.get("title", "Streamer Highlight")
             attribution_text = f"Source: {source_url}"
+            if dl_info.get("section_downloaded", True):
+                # yt-dlp extracted only the targeted section, so the output file starts at 0.0
+                clip_start_sec = 0.0
+                clip_end_sec = req_end_sec - req_start_sec
+            else:
+                clip_start_sec = req_start_sec
+                clip_end_sec = req_end_sec
         else:
             raise ValueError("No video source provided. Please upload an MP4 or provide an authorized video URL.")
 
@@ -206,29 +324,44 @@ class PipelineRunner:
             "attribution": attribution_text,
         })
 
-        # Clip start & end boundaries
-        manual_start = params.get("manual_start")
-        manual_end = params.get("manual_end")
-        target_duration = int(params.get("target_duration", 30))
-
-        if manual_start is not None and manual_end is not None and manual_end > manual_start:
-            start_sec = float(manual_start)
-            end_sec = float(manual_end)
-        else:
-            start_sec = 0.0
-            meta = get_video_metadata(video_path)
-            vid_dur = meta.get("duration", 0.0)
-            end_sec = min(vid_dur if vid_dur > 0 else 30.0, start_sec + target_duration)
-
         progress(0.4, "Reframing to 1080x1920 vertical format with smart blur...", "rendering")
         out_clip = APP_SETTINGS.clips_dir / f"clip_{job_id}.mp4"
 
-        # Generate Subtitles
-        clip_title_words = (params.get("title") or source_title).split()[:12]
-        words = [
-            WordTimestamp(w, round(start_sec + i * 0.38, 2), round(start_sec + (i + 1) * 0.38, 2))
-            for i, w in enumerate(clip_title_words)
-        ]
+        # Generate Subtitles using speech transcription or transcript/headline
+        words: List[WordTimestamp] = []
+        openai_key = self.db.get_setting("llm_api_key", "")
+
+        if openai_key:
+            try:
+                progress(0.45, "Transcribing clip speech with Whisper AI for exact word captions...", "transcribing")
+                from backend.transcriber import transcribe_video_audio
+                raw_words = await _to_thread(transcribe_video_audio, video_path, openai_key)
+                for rw in raw_words:
+                    if clip_start_sec <= rw.start <= clip_end_sec + 0.5:
+                        words.append(WordTimestamp(
+                            rw.word,
+                            round(max(0.0, rw.start - clip_start_sec), 2),
+                            round(max(0.05, rw.end - clip_start_sec), 2),
+                        ))
+            except Exception as e:
+                logger.warning("Whisper transcription for streamer clip failed: %s", e)
+
+        if not words:
+            transcript_text = params.get("transcript") or params.get("title") or source_title
+            clean_transcript = re.sub(r"[#\[\(].*?[#\]\)]", "", transcript_text).strip()
+            spoken_words = [w for w in re.split(r"\s+", clean_transcript) if w]
+            if not spoken_words:
+                spoken_words = ["VIRAL", "MOMENT", "STREAM"]
+
+            clip_duration = max(1.0, clip_end_sec - clip_start_sec)
+            sec_per_word = max(0.28, min(0.45, clip_duration / max(1, len(spoken_words))))
+            for i, w in enumerate(spoken_words):
+                w_start = round(i * sec_per_word, 2)
+                w_end = round(w_start + sec_per_word, 2)
+                if w_start >= clip_duration:
+                    break
+                words.append(WordTimestamp(w, w_start, min(clip_duration, w_end)))
+
         ass_path = generate_animated_ass(
             words,
             APP_SETTINGS.temp_dir / f"subs_{job_id}.ass",
@@ -237,22 +370,34 @@ class PipelineRunner:
 
         music_id = params.get("music_track") or params.get("music_file")
         music_path = AssetManager.get_music_path(music_id)
+        music_vol = float(params.get("music_volume", 0.60))
+        reframe_style = params.get("reframe_style", "crop_fill")
+
+        stickers, sfx_cues = self._resolve_meme_reactions(
+            params=params,
+            words=words,
+            target_duration=max(1.0, clip_end_sec - clip_start_sec),
+        )
 
         await _to_thread(
             self.processor.process_streamer_clip,
             source_video=video_path,
-            start_time=start_sec,
-            end_time=end_sec,
+            start_time=clip_start_sec,
+            end_time=clip_end_sec,
             subtitles_ass=ass_path,
             output_path=out_clip,
             music_audio=music_path,
             quality="1080p",
+            reframe_style=reframe_style,
+            music_volume=music_vol,
+            stickers=stickers,
+            sfx_cues=sfx_cues,
             progress_callback=lambda p, m: progress(0.4 + (p * 0.35), m),
         )
 
         progress(0.8, "Generating AI metadata (Title, Description, Hashtags)...", "generating_metadata")
         meta = generate_metadata(
-            content_text=params.get("title") or source_title,
+            content_text=params.get("transcript") or params.get("title") or source_title,
             mode="streamer",
             source_url=source_url,
             attribution=attribution_text,
@@ -261,7 +406,7 @@ class PipelineRunner:
             api_key=self.db.get_setting("llm_api_key", ""),
         )
 
-        final_title = params.get("title") or meta["title"]
+        final_title = format_shorts_title(params.get("title") or meta["title"], content_text=params.get("transcript") or "", mode="streamer")
         self.db.update_job(job_id, {
             "title": final_title,
             "description": meta["description"],
@@ -270,7 +415,7 @@ class PipelineRunner:
             "video_path": str(out_clip),
             "preview_url": f"/api/clips/{out_clip.name}/preview",
             "download_url": f"/api/clips/{out_clip.name}/download",
-            "duration": round(end_sec - start_sec, 2),
+            "duration": round(clip_end_sec - clip_start_sec, 2),
         })
 
     # -----------------------------------------------------------------------
@@ -299,9 +444,24 @@ class PipelineRunner:
         else:
             bg_path = AssetManager.get_background_path(bg_id)
 
-        # Generate voiceover and script if requested
-        if voice_id and voice_id != "none":
-            progress(0.2, f"Generating script on topic: '{topic}'...", "generating_script")
+        # Audio & Narration Routing: Auto-Caption (Transcribe Video), AI TTS Narration, or Raw Footage
+        if voice_id == "auto_caption":
+            # Auto-Caption mode: Listen to footage audio and generate animated synchronized captions
+            progress(0.25, "Extracting audio from video...", "processing")
+            from backend.transcriber import transcribe_video_audio
+            openai_key = self.db.get_setting("llm_api_key", "")
+            progress(0.35, "Listening to video speech & generating word timestamps with Whisper...", "transcribing")
+            words = await _to_thread(transcribe_video_audio, bg_path, openai_key)
+            script = " ".join(w.word for w in words)
+            progress(0.55, "Generating synchronized animated captions in safe zone...", "generating_subtitles")
+            ass_path = generate_animated_ass(
+                words=words,
+                output_ass_path=APP_SETTINGS.temp_dir / f"subs_{job_id}.ass",
+                style_name=caption_style,
+            )
+            voice_path = None
+        elif voice_id and voice_id != "none":
+            progress(0.2, f"Generating narration script on topic: '{topic}'...", "generating_script")
             script = generate_script(
                 mode="parkour",
                 topic=topic,
@@ -321,7 +481,7 @@ class PipelineRunner:
                 output_path=voice_file,
             )
 
-            progress(0.55, "Generating synchronized animated captions...", "generating_subtitles")
+            progress(0.55, "Generating synchronized animated captions in safe zone...", "generating_subtitles")
             ass_path = generate_animated_ass(
                 words=words,
                 output_ass_path=APP_SETTINGS.temp_dir / f"subs_{job_id}.ass",
@@ -335,39 +495,37 @@ class PipelineRunner:
 
         progress(0.68, "Rendering vertical 1080x1920 Short...", "rendering")
         music_path = AssetManager.get_music_path(music_id)
+        music_vol = float(params.get("music_volume", 0.60))
         out_clip = APP_SETTINGS.clips_dir / f"short_{job_id}.mp4"
 
-        if voice_path:
-            await _to_thread(
-                self.processor.assemble_short,
-                background_video=bg_path,
-                voiceover_audio=voice_path,
-                subtitles_ass=ass_path,
-                output_path=out_clip,
-                music_audio=music_path,
-                target_duration=target_dur,
-                quality="1080p",
-                progress_callback=lambda p, m: progress(0.68 + (p * 0.2), m),
-            )
-        else:
-            # Use processor streamer clip logic for background video + music
-            await _to_thread(
-                self.processor.process_streamer_clip,
-                source_video=bg_path,
-                start_time=0.0,
-                end_time=float(target_dur),
-                output_path=out_clip,
-                music_audio=music_path,
-                quality="1080p",
-                progress_callback=lambda p, m: progress(0.68 + (p * 0.2), m),
-            )
+        reframe_style = params.get("reframe_style", "crop_fill")
+
+        stickers, sfx_cues = self._resolve_meme_reactions(
+            params=params,
+            words=locals().get("words") or [],
+            target_duration=float(target_dur),
+        )
+
+        await _to_thread(
+            self.processor.assemble_short,
+            background_video=bg_path,
+            voiceover_audio=voice_path,
+            subtitles_ass=ass_path,
+            output_path=out_clip,
+            music_audio=music_path,
+            target_duration=target_dur,
+            quality="1080p",
+            reframe_style=reframe_style,
+            music_volume=music_vol,
+            stickers=stickers,
+            sfx_cues=sfx_cues,
+            progress_callback=lambda p, m: progress(0.68 + (p * 0.2), m),
+        )
 
         progress(0.9, "Generating AI title and description...", "generating_metadata")
         meta = generate_metadata(
-            content_text=script or "Parkour Highlight",
+            content_text=script or "Viral Highlight",
             mode="parkour",
-            license_info="User Provided / Licensed Media",
-            attribution="ClipForge Video Pipeline",
             provider=self.db.get_setting("llm_provider", "offline"),
             api_key=self.db.get_setting("llm_api_key", ""),
         )
@@ -447,7 +605,16 @@ class PipelineRunner:
         progress(0.7, "Rendering 9:16 vertical story Short...", "rendering")
         bg_path = AssetManager.get_background_path(bg_id)
         music_path = AssetManager.get_music_path(music_id)
+        music_vol = float(params.get("music_volume", 0.60))
         out_clip = APP_SETTINGS.clips_dir / f"short_{job_id}.mp4"
+
+        reframe_style = params.get("reframe_style", "crop_fill")
+
+        stickers, sfx_cues = self._resolve_meme_reactions(
+            params=params,
+            words=words,
+            target_duration=float(target_dur),
+        )
 
         await _to_thread(
             self.processor.assemble_short,
@@ -458,6 +625,10 @@ class PipelineRunner:
             music_audio=music_path,
             target_duration=target_dur,
             quality="1080p",
+            reframe_style=reframe_style,
+            music_volume=music_vol,
+            stickers=stickers,
+            sfx_cues=sfx_cues,
             progress_callback=lambda p, m: progress(0.7 + (p * 0.18), m),
         )
 
@@ -521,7 +692,7 @@ class PipelineRunner:
         """Fast test mode that creates a short 8-second sample video without external network."""
         progress(0.1, "Initializing test sample assets...", "initializing")
         bg_path = AssetManager.get_background_path(None)
-        music_path = AssetManager.get_music_path("chill_ambient.aac")
+        music_path = AssetManager.get_music_path("upbeat_pulse.aac")
 
         progress(0.3, "Synthesizing test voiceover...", "synthesizing_audio")
         voice_file = APP_SETTINGS.temp_dir / f"voice_{job_id}.mp3"
@@ -543,6 +714,12 @@ class PipelineRunner:
         progress(0.7, "Rendering 1080x1920 test Short...", "rendering")
         out_clip = APP_SETTINGS.clips_dir / f"test_short_{job_id}.mp4"
 
+        stickers, sfx_cues = self._resolve_meme_reactions(
+            params=params,
+            words=words,
+            target_duration=8.0,
+        )
+
         await _to_thread(
             self.processor.assemble_short,
             background_video=bg_path,
@@ -552,6 +729,8 @@ class PipelineRunner:
             music_audio=music_path,
             target_duration=8.0,
             quality="1080p",
+            stickers=stickers,
+            sfx_cues=sfx_cues,
             progress_callback=lambda p, m: progress(0.7 + (p * 0.2), m),
         )
 
@@ -564,10 +743,10 @@ class PipelineRunner:
 
         self.db.update_job(job_id, {
             "script": script,
-            "title": "ClipForge Video Pipeline Test 🚀 #Shorts",
+            "title": format_shorts_title("ClipForge Video Pipeline Test 🚀", content_text="pipeline test", mode="parkour"),
             "description": meta["description"],
             "tags": "clipforge, test, automated video, ai editor",
-            "hashtags": "#shorts #clipforge #automation",
+            "hashtags": " ".join(meta["hashtags"]),
             "video_path": str(out_clip),
             "preview_url": f"/api/clips/{out_clip.name}/preview",
             "download_url": f"/api/clips/{out_clip.name}/download",

@@ -118,6 +118,7 @@ class Database:
                     youtube_video_url TEXT,
                     title TEXT,
                     privacy_status TEXT,
+                    scheduled_at TEXT DEFAULT '',
                     uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     status TEXT,
                     error TEXT DEFAULT '',
@@ -125,6 +126,12 @@ class Database:
                 );
                 """
             )
+
+            # Auto-migrate uploads table for scheduled_at if missing
+            try:
+                cursor.execute("ALTER TABLE uploads ADD COLUMN scheduled_at TEXT DEFAULT '';")
+            except Exception:
+                pass
 
             # OAuth states table for PKCE code_verifier persistence
             cursor.execute(
@@ -171,6 +178,13 @@ class Database:
                 );
                 """
             )
+
+            # Auto-migrate jobs table with source reference tracking columns if missing
+            for col in ("background_id", "source_file", "sticker_id", "sfx_id"):
+                try:
+                    cursor.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT DEFAULT '';")
+                except Exception:
+                    pass
 
             # Seed default settings if missing
             for key, val in DEFAULT_SETTINGS.items():
@@ -232,7 +246,7 @@ class Database:
     # -----------------------------------------------------------------------
 
     def create_job(self, job_data: Dict[str, Any]) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+        now = job_data.get("created_at") or datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             conn.execute(
                 """
@@ -242,6 +256,7 @@ class Database:
                     caption_style, music_track, script, title, description, tags,
                     hashtags, video_path, preview_url, download_url, youtube_video_id,
                     youtube_video_url, privacy_status, auto_publish, error_message,
+                    background_id, source_file, sticker_id, sfx_id,
                     created_at, updated_at
                 ) VALUES (
                     :id, :mode, :status, :progress, :message, :source_url, :source_title,
@@ -249,6 +264,7 @@ class Database:
                     :caption_style, :music_track, :script, :title, :description, :tags,
                     :hashtags, :video_path, :preview_url, :download_url, :youtube_video_id,
                     :youtube_video_url, :privacy_status, :auto_publish, :error_message,
+                    :background_id, :source_file, :sticker_id, :sfx_id,
                     :created_at, :updated_at
                 );
                 """,
@@ -280,6 +296,10 @@ class Database:
                     "privacy_status": job_data.get("privacy_status", "private"),
                     "auto_publish": 1 if job_data.get("auto_publish") else 0,
                     "error_message": job_data.get("error_message", ""),
+                    "background_id": job_data.get("background_id") or "",
+                    "source_file": job_data.get("source_file") or "",
+                    "sticker_id": job_data.get("sticker_id") or "",
+                    "sfx_id": job_data.get("sfx_id") or "",
                     "created_at": now,
                     "updated_at": now,
                 },
@@ -332,14 +352,15 @@ class Database:
         privacy_status: str,
         status: str = "success",
         error: str = "",
+        scheduled_at: Optional[str] = None,
     ) -> int:
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO uploads (
                     job_id, youtube_video_id, youtube_video_url, title,
-                    privacy_status, status, error, uploaded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
+                    privacy_status, status, error, scheduled_at, uploaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
                 """,
                 (
                     job_id,
@@ -349,6 +370,7 @@ class Database:
                     privacy_status,
                     status,
                     error,
+                    scheduled_at or "",
                 ),
             )
             conn.commit()
@@ -483,6 +505,20 @@ class Database:
             )
             conn.commit()
 
+    def update_user_media_filepath(self, media_id: str, filepath: str, thumbnail_path: Optional[str] = None) -> None:
+        with self._get_connection() as conn:
+            if thumbnail_path is not None:
+                conn.execute(
+                    "UPDATE user_media SET filepath = ?, thumbnail_path = ? WHERE id = ?",
+                    (filepath, thumbnail_path, media_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE user_media SET filepath = ? WHERE id = ?",
+                    (filepath, media_id),
+                )
+            conn.commit()
+
     def list_user_media(self, media_type: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
             if media_type:
@@ -500,3 +536,121 @@ class Database:
         with self._get_connection() as conn:
             row = conn.execute("SELECT * FROM user_media WHERE id = ?", (media_id,)).fetchone()
             return dict(row) if row else None
+
+    def get_user_media_by_filename(self, filename: str, media_type: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            if media_type:
+                rows = conn.execute(
+                    "SELECT * FROM user_media WHERE filename = ? AND media_type = ?",
+                    (filename, media_type),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM user_media WHERE filename = ?",
+                    (filename,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_user_media(self, identifier: str) -> List[Dict[str, Any]]:
+        """Delete user_media rows matching id or filename and return removed records."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM user_media WHERE id = ? OR filename = ?",
+                (identifier, identifier),
+            ).fetchall()
+            records = [dict(r) for r in rows]
+            if records:
+                conn.execute(
+                    "DELETE FROM user_media WHERE id = ? OR filename = ?",
+                    (identifier, identifier),
+                )
+                conn.commit()
+            return records
+
+    def find_media_references(self, filename: str, filepath: str = "") -> Dict[str, Any]:
+        """
+        Inspect jobs and VOD analyses to determine whether a stored media asset is actively in use
+        or referenced by saved projects.
+        """
+        active_statuses = {
+            "queued", "initializing", "downloading", "transcribing",
+            "generating_script", "synthesizing_audio", "generating_subtitles",
+            "rendering", "generating_metadata", "uploading", "analyzing",
+        }
+        needles = {n.strip() for n in (filename, Path(filename).name if filename else "", filepath) if n and n.strip()}
+        active_refs: List[Dict[str, Any]] = []
+        past_refs: List[Dict[str, Any]] = []
+
+        if not needles:
+            return {"active_jobs": [], "past_projects": [], "in_use": False, "active_in_use": False}
+
+        with self._get_connection() as conn:
+            job_rows = conn.execute(
+                """
+                SELECT id, mode, status, title, source_title, music_track, background_id, source_file, sticker_id, sfx_id, video_path
+                FROM jobs
+                ORDER BY datetime(created_at) DESC
+                """
+            ).fetchall()
+            for r in job_rows:
+                d = dict(r)
+                fields_to_check = [
+                    d.get("music_track", ""),
+                    d.get("background_id", ""),
+                    d.get("source_file", ""),
+                    d.get("sticker_id", ""),
+                    d.get("sfx_id", ""),
+                    d.get("source_title", ""),
+                ]
+                if any(f in needles or (Path(f).name in needles if f else False) for f in fields_to_check if f):
+                    ref_info = {
+                        "type": "job",
+                        "id": d["id"],
+                        "title": d.get("title") or d.get("source_title") or f"{d['mode']} project ({d['id']})",
+                        "status": d.get("status", ""),
+                    }
+                    if d.get("status") in active_statuses:
+                        active_refs.append(ref_info)
+                    else:
+                        past_refs.append(ref_info)
+
+            vod_rows = conn.execute(
+                "SELECT id, title, source, status FROM vod_analyses ORDER BY datetime(created_at) DESC"
+            ).fetchall()
+            for r in vod_rows:
+                d = dict(r)
+                src = d.get("source", "")
+                if src and (src in needles or Path(src).name in needles):
+                    ref_info = {
+                        "type": "vod_analysis",
+                        "id": d["id"],
+                        "title": d.get("title") or f"VOD Analysis ({d['id']})",
+                        "status": d.get("status", ""),
+                    }
+                    if d.get("status") in active_statuses:
+                        active_refs.append(ref_info)
+                    else:
+                        past_refs.append(ref_info)
+
+        return {
+            "active_jobs": active_refs,
+            "past_projects": past_refs,
+            "in_use": bool(active_refs or past_refs),
+            "active_in_use": bool(active_refs),
+        }
+
+    def clear_media_references(self, filename: str, filepath: str = "") -> None:
+        """Safely neutralize dangling source references in historical records while keeping rendered clips intact."""
+        needles = [n.strip() for n in (filename, Path(filename).name if filename else "", filepath) if n and n.strip()]
+        if not needles:
+            return
+        placeholder = f"[Deleted: {Path(filename).name}]"
+        with self._get_connection() as conn:
+            for n in needles:
+                conn.execute("UPDATE jobs SET music_track = ? WHERE music_track = ?", (placeholder, n))
+                conn.execute("UPDATE jobs SET background_id = ? WHERE background_id = ?", (placeholder, n))
+                conn.execute("UPDATE jobs SET source_file = ? WHERE source_file = ?", (placeholder, n))
+                conn.execute("UPDATE jobs SET sticker_id = '' WHERE sticker_id = ?", (n,))
+                conn.execute("UPDATE jobs SET sfx_id = 'none' WHERE sfx_id = ?", (n,))
+                conn.execute("UPDATE vod_analyses SET source = ? WHERE source = ?", (placeholder, n))
+            conn.commit()

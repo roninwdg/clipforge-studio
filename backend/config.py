@@ -85,6 +85,50 @@ def find_ytdlp() -> Optional[str]:
 YTDLP_EXECUTABLE: Optional[str] = find_ytdlp()
 
 
+def find_node() -> Optional[str]:
+    """Locate Node.js executable to power yt-dlp JavaScript challenge deciphering."""
+    system_which = shutil.which("node")
+    if system_which:
+        return system_which
+    common_win = [
+        Path(r"C:\Program Files\nodejs\node.exe"),
+        Path(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ]
+    for p in common_win:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+NODE_EXECUTABLE: Optional[str] = find_node()
+
+
+def find_cloudflared() -> Optional[str]:
+    """
+    Locate cloudflared executable for secure Cloudflare Tunnel:
+    1. Environment variable CLOUDFLARED_PATH
+    2. Local ShortsStudio/bin/cloudflared.exe
+    3. System PATH
+    """
+    env_path = os.environ.get("CLOUDFLARED_PATH")
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
+    local_exe_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    local_bin = PROJECT_ROOT / "bin" / local_exe_name
+    if local_bin.is_file():
+        return str(local_bin)
+
+    system_which = shutil.which("cloudflared")
+    if system_which:
+        return system_which
+
+    return None
+
+
+CLOUDFLARED_EXECUTABLE: Optional[str] = find_cloudflared()
+
+
 # ---------------------------------------------------------------------------
 # Quality / Resolution presets (Strict 9:16 for YouTube Shorts)
 # ---------------------------------------------------------------------------
@@ -144,18 +188,19 @@ ASPECT_RATIO_FLOAT: float = 9.0 / 16.0
 class SubtitlePosition:
     """
     Subtitles placed safely inside YouTube Shorts canvas:
-    - Avoid bottom 240px (sound icon, channel name, subscribe button)
+    - Avoid bottom 650px (sound icon, channel name, subscribe button, title/description)
+    - Positioned in lower third (Y ~1140-1220 in 1080x1920), safely above description and well below center (960px)
     - Avoid top 160px (search bar, header overlays)
     - Avoid right 120px (like, dislike, comment, share icons)
     """
-    margin_v: int = 240  # pixels from bottom edge
-    margin_h: int = 50   # horizontal safety margin
+    margin_v: int = 700  # pixels from bottom edge (clears YouTube title/channel overlay completely)
+    margin_h: int = 60   # horizontal safety margin
     alignment: int = 2   # ASS alignment: 2 = bottom-center
 
 
 SUBTITLE_POSITIONS: Dict[str, SubtitlePosition] = {
-    "1080p": SubtitlePosition(margin_v=240, margin_h=50),
-    "720p": SubtitlePosition(margin_v=160, margin_h=35),
+    "1080p": SubtitlePosition(margin_v=700, margin_h=60),
+    "720p": SubtitlePosition(margin_v=460, margin_h=40),
 }
 
 
@@ -182,46 +227,46 @@ SUBTITLE_STYLES: Dict[str, SubtitleStyleDef] = {
     # MrBeast style: Vibrant yellow highlight, ultra-bold, thick black stroke
     "mrbeast": SubtitleStyleDef(
         font_name="Arial",
-        font_size=22,
-        primary_color="&H0000FFFF",     # Bright Yellow
-        secondary_color="&H00FFFFFF",   # Crisp White
+        font_size=27,
+        primary_color="&H00FFFFFF",     # Crisp White (base)
+        secondary_color="&H0000FFFF",   # Vibrant Yellow (highlight)
         outline_color="&H00000000",     # Deep Black
         back_color="&H80000000",
         bold=True,
-        outline_width=4.0,
-        shadow_depth=2.0,
+        outline_width=4.5,
+        shadow_depth=2.2,
         border_style=1,
     ),
     # Modern Clean: Crisp white with subtle outline
     "bold_white": SubtitleStyleDef(
         font_name="Arial",
-        font_size=20,
-        primary_color="&H00FFFFFF",     # White
-        secondary_color="&H0000FFFF",   # Yellow highlight
-        outline_color="&H00000000",
+        font_size=26,
+        primary_color="&H00A0A0A0",     # Soft light grey for inactive words
+        secondary_color="&H00FFFFFF",   # Pure Crisp White for active word (NO YELLOW)
+        outline_color="&H00000000",     # Solid Black stroke
         back_color="&H00000000",
         bold=True,
-        outline_width=3.5,
-        shadow_depth=1.5,
+        outline_width=4.0,
+        shadow_depth=1.8,
         border_style=1,
     ),
     # Cyberpunk Neon: Cyan primary with magenta/neon glow
     "cyberpunk": SubtitleStyleDef(
         font_name="Impact",
-        font_size=22,
+        font_size=27,
         primary_color="&H00FFFF00",     # Cyan
         secondary_color="&H00FF00FF",   # Magenta
         outline_color="&H00000000",
         back_color="&H60000000",
         bold=True,
-        outline_width=3.5,
-        shadow_depth=2.0,
+        outline_width=4.2,
+        shadow_depth=2.2,
         border_style=1,
     ),
     # Boxed Minimal: Clean white typography inside a translucent dark background
     "boxed": SubtitleStyleDef(
         font_name="Arial",
-        font_size=18,
+        font_size=25,
         primary_color="&H00FFFFFF",
         secondary_color="&H0000FFFF",
         outline_color="&H00000000",
@@ -250,11 +295,17 @@ class AppSettings:
     assets_dir: Path = field(default_factory=lambda: DATA_DIR / "assets")
     bg_video_dir: Path = field(default_factory=lambda: DATA_DIR / "assets" / "backgrounds")
     music_dir: Path = field(default_factory=lambda: DATA_DIR / "assets" / "music")
+    stickers_dir: Path = field(default_factory=lambda: DATA_DIR / "assets" / "stickers")
+    sfx_dir: Path = field(default_factory=lambda: DATA_DIR / "assets" / "sfx")
     user_videos_dir: Path = field(default_factory=lambda: DATA_DIR / "uploads" / "videos")
     user_audio_dir: Path = field(default_factory=lambda: DATA_DIR / "uploads" / "audio")
+    user_stickers_dir: Path = field(default_factory=lambda: DATA_DIR / "uploads" / "stickers")
+    opening_stickers_dir: Path = field(default_factory=lambda: DATA_DIR / "uploads" / "opening_stickers")
+    temp_opening_stickers_dir: Path = field(default_factory=lambda: DATA_DIR / "temp" / "opening_stickers")
+    user_sfx_dir: Path = field(default_factory=lambda: DATA_DIR / "uploads" / "sfx")
     tts_cache_dir: Path = field(default_factory=lambda: DATA_DIR / "temp" / "tts_cache")
     db_path: Path = field(default_factory=lambda: DATA_DIR / "shorts_factory.db")
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8000
     debug: bool = True
 
@@ -268,8 +319,14 @@ class AppSettings:
             self.assets_dir,
             self.bg_video_dir,
             self.music_dir,
+            self.stickers_dir,
+            self.sfx_dir,
             self.user_videos_dir,
             self.user_audio_dir,
+            self.user_stickers_dir,
+            self.opening_stickers_dir,
+            self.temp_opening_stickers_dir,
+            self.user_sfx_dir,
             self.tts_cache_dir,
             DATA_DIR,
         ):

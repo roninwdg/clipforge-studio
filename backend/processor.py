@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,170 @@ from backend.config import (
 from backend.tts import get_audio_duration
 
 logger = logging.getLogger(__name__)
+
+_SFX_GAIN_CACHE: Dict[Tuple[str, int, int], float] = {}
+_GIF_DURATION_CACHE: Dict[Tuple[str, int, int], float] = {}
+SFX_TARGET_MEAN_DB = -14.5
+SFX_MAX_PEAK_DB = -2.0
+SFX_MAX_DURATION_SEC = 3.0
+SFX_FADEOUT_SEC = 0.20
+MIN_GIF_PTS_FACTOR = 0.08
+
+
+def get_gif_duration(gif_path: str | Path) -> float:
+    """
+    Probe an animated GIF's single-loop duration in seconds via FFmpeg (-ignore_loop 1).
+    Results are cached by resolved path, mtime, and file size. Returns 0.0 if unavailable.
+    """
+    p = Path(gif_path)
+    if not p.exists():
+        return 0.0
+
+    try:
+        st = p.stat()
+        cache_key: Optional[Tuple[str, int, int]] = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        if cache_key in _GIF_DURATION_CACHE:
+            return _GIF_DURATION_CACHE[cache_key]
+    except Exception:
+        cache_key = None
+
+    dur = 0.0
+    try:
+        res = subprocess.run(
+            [FFMPEG_EXECUTABLE, "-ignore_loop", "1", "-i", str(p)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=8,
+        )
+        dur_m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr)
+        if dur_m:
+            h, m, s = dur_m.groups()
+            dur = int(h) * 3600 + int(m) * 60 + float(s)
+        else:
+            res_null = subprocess.run(
+                [FFMPEG_EXECUTABLE, "-ignore_loop", "1", "-i", str(p), "-f", "null", "-"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                timeout=10,
+            )
+            times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", res_null.stderr)
+            if times:
+                h, m, s = times[-1]
+                dur = int(h) * 3600 + int(m) * 60 + float(s)
+    except Exception as e:
+        logger.warning("Could not probe GIF duration for %s: %s", p.name, e)
+
+    dur = round(max(0.0, dur), 4)
+    if cache_key is not None:
+        _GIF_DURATION_CACHE[cache_key] = dur
+    return dur
+
+
+def _build_gif_pts_prefix(gif_path: str | Path, t_st: float, active_dur: float) -> str:
+    """
+    Build the FFmpeg setpts prefix for an animated GIF overlay.
+    Speeds up GIFs whose single-loop duration exceeds active_dur so a full loop finishes cleanly;
+    keeps shorter GIFs at native 1.0x speed.
+    """
+    gif_dur = get_gif_duration(gif_path)
+    if gif_dur > active_dur and active_dur > 0.0:
+        pts_factor = max(MIN_GIF_PTS_FACTOR, active_dur / gif_dur)
+        return f"setpts=((PTS-STARTPTS)*{pts_factor:.4f})+{t_st:.2f}/TB,"
+    return f"setpts=PTS-STARTPTS+{t_st:.2f}/TB,"
+
+
+def compute_sfx_gain_db(
+    sfx_path: str | Path,
+    target_mean_db: float = SFX_TARGET_MEAN_DB,
+    max_duration: float = SFX_MAX_DURATION_SEC,
+) -> float:
+    """
+    Measure an SFX file's mean volume (within its capped max_duration window) via
+    FFmpeg volumedetect and return the exact dB adjustment needed so every SFX plays
+    at the same uniform perceived volume (transient peaks are handled by alimiter).
+    """
+    p = Path(sfx_path)
+    if not p.exists():
+        return -5.0
+
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        if cache_key in _SFX_GAIN_CACHE:
+            return _SFX_GAIN_CACHE[cache_key]
+    except Exception:
+        cache_key = None
+
+    gain_db = -5.0
+    try:
+        res = subprocess.run(
+            [
+                FFMPEG_EXECUTABLE, "-y", "-i", str(p),
+                "-af", f"atrim=0:{max_duration:.2f},asetpts=PTS-STARTPTS,volumedetect",
+                "-f", "null", "-",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        mean_m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", res.stderr)
+        if mean_m:
+            mean_db = float(mean_m.group(1))
+            gain_db = target_mean_db - mean_db
+            gain_db = max(-28.0, min(24.0, round(gain_db, 2)))
+    except Exception as e:
+        logger.warning("Could not measure SFX volume for %s: %s", p.name, e)
+
+    if cache_key is not None:
+        _SFX_GAIN_CACHE[cache_key] = gain_db
+    return gain_db
+
+
+def _build_sfx_filter_chains(
+    sfx_stream_indices: List[Tuple[int, Dict[str, Any]]],
+) -> Tuple[List[str], List[str]]:
+    """Build normalized, 3-second-capped, level-matched FFmpeg filter chains for all SFX cues."""
+    filters: List[str] = []
+    labels: List[str] = []
+    fade_start = max(0.0, SFX_MAX_DURATION_SEC - SFX_FADEOUT_SEC)
+    for idx, (sfx_stream_idx, cue) in enumerate(sfx_stream_indices):
+        delay_ms = int(max(0.0, float(cue.get("start", 0.0))) * 1000)
+        cue_vol = max(0.05, min(2.5, float(cue.get("volume", 1.0))))
+        base_gain_db = compute_sfx_gain_db(cue["path"])
+        total_db = base_gain_db + (20.0 * math.log10(cue_vol))
+        cue_label = f"[sfx_{idx}]"
+        filters.append(
+            f"[{sfx_stream_idx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{SFX_MAX_DURATION_SEC:.2f},asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.2f}:d={SFX_FADEOUT_SEC:.2f},"
+            f"volume={total_db:.2f}dB,alimiter=limit=0.85:attack=3:release=40:level=disabled,"
+            f"adelay={delay_ms}|{delay_ms},apad{cue_label}"
+        )
+        labels.append(cue_label)
+    return filters, labels
+
+
+def _build_final_audio_mix(
+    audio_mix_inputs: List[str],
+    duration: float,
+) -> Tuple[List[str], str]:
+    """Mix audio inputs at unity gain so voiceover, music, and all SFX keep consistent normal volume."""
+    if len(audio_mix_inputs) > 1:
+        n = len(audio_mix_inputs)
+        amix_str = (
+            "".join(audio_mix_inputs)
+            + f"amix=inputs={n}:duration=first:dropout_transition=0,volume={n:.2f},alimiter=limit=0.95:level=disabled[aout]"
+        )
+        return [amix_str], "[aout]"
+    if len(audio_mix_inputs) == 1:
+        return [f"{audio_mix_inputs[0]}alimiter=limit=0.95:level=disabled[aout]"], "[aout]"
+    return [f"aevalsrc=0:d={duration:.3f}:s=44100:c=stereo[aout]"], "[aout]"
 
 
 def escape_ffmpeg_filter_path(filepath: str | Path) -> str:
@@ -55,6 +220,8 @@ def get_video_metadata(video_path: str | Path) -> Dict[str, Any]:
         "duration": 0.0,
         "has_audio": False,
         "has_video": False,
+        "moov_missing": False,
+        "error": "",
     }
     cmd = [
         FFMPEG_EXECUTABLE,
@@ -64,6 +231,10 @@ def get_video_metadata(video_path: str | Path) -> Dict[str, Any]:
     try:
         proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
         err_out = proc.stderr
+
+        if "moov atom not found" in err_out:
+            meta["moov_missing"] = True
+            meta["error"] = "moov atom not found"
 
         # Duration
         dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", err_out)
@@ -82,6 +253,7 @@ def get_video_metadata(video_path: str | Path) -> Dict[str, Any]:
             meta["has_audio"] = True
     except Exception as e:
         logger.warning("Failed to probe video %s: %s", video_path, e)
+        meta["error"] = str(e)
 
     return meta
 
@@ -96,20 +268,30 @@ class VideoProcessor:
     def assemble_short(
         self,
         background_video: str | Path,
-        voiceover_audio: str | Path,
+        voiceover_audio: Optional[str | Path] = None,
         subtitles_ass: Optional[str | Path] = None,
         output_path: str | Path = "output.mp4",
         music_audio: Optional[str | Path] = None,
         target_duration: Optional[float] = None,
         quality: str = "1080p",
-        reframe_style: str = "smart_blur",  # "smart_blur" | "center_crop"
+        reframe_style: str = "crop_fill",  # "crop_fill" (Full 9:16) | "smart_blur" (Cinematic Backdrop)
+        music_volume: float = 0.60,
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        sticker_image: Optional[str | Path] = None,
+        sticker_start: float = 0.0,
+        sticker_duration: float = 3.0,
+        sticker_position: str = "top_center",
+        sfx_audio: Optional[str | Path] = None,
+        sfx_volume: float = 1.0,
+        stickers: Optional[List[Dict[str, Any]]] = None,
+        sfx_cues: Optional[List[Dict[str, Any]]] = None,
     ) -> Path:
         """
         Assemble a complete vertical Short:
         - Loops or trims background video
         - Converts to vertical 1080x1920 without stretching
-        - Mixes voiceover with ducked background music
+        - Overlays animated meme stickers with precise timing
+        - Mixes voiceover, SFX, and ducked background music
         - Burns styled ASS subtitles
         - Normalizes audio to broadcast levels
         """
@@ -122,45 +304,147 @@ class VideoProcessor:
         preset: QualityPreset = get_quality_preset(quality)
         w, h = preset.width, preset.height
 
-        # Calculate target duration based on voiceover audio
-        voice_dur = get_audio_duration(Path(voiceover_audio))
-        duration = min(60.0, max(5.0, voice_dur + 0.5))
-        if target_duration and target_duration > 0:
-            duration = min(60.0, min(duration, float(target_duration)))
+        # Probe background video metadata
+        bg_meta = get_video_metadata(background_video)
+
+        # Calculate target duration based on voiceover audio or background video
+        has_voiceover = bool(voiceover_audio and Path(voiceover_audio).exists())
+        if has_voiceover:
+            voice_dur = get_audio_duration(Path(voiceover_audio))
+            duration = min(60.0, max(5.0, voice_dur + 0.5))
+            if target_duration and target_duration > 0:
+                duration = min(60.0, min(duration, float(target_duration)))
+        else:
+            bg_dur = bg_meta.get("duration", 30.0)
+            duration = min(60.0, float(target_duration or bg_dur or 30.0))
 
         logger.info("Rendering Short: duration=%.2fs, resolution=%dx%d", duration, w, h)
 
         if progress_callback:
             progress_callback(0.2, "Building FFmpeg render graph...")
 
+        # Track input files and streams
+        cmd = [
+            self.ffmpeg_bin,
+            "-y",
+            "-stream_loop", "-1",
+            "-i", str(background_video),
+        ]
+        curr_input_idx = 1
+
+        voice_stream = None
+        if has_voiceover:
+            cmd.extend(["-i", str(voiceover_audio)])
+            voice_stream = f"[{curr_input_idx}:a]"
+            curr_input_idx += 1
+        elif bg_meta.get("has_audio"):
+            voice_stream = "[0:a]"
+
+        has_music = bool(music_audio and Path(music_audio).exists())
+        music_stream = None
+        if has_music:
+            cmd.extend(["-stream_loop", "-1", "-i", str(music_audio)])
+            music_stream = f"[{curr_input_idx}:a]"
+            curr_input_idx += 1
+
+        # Collect all stickers to overlay (multi-sticker sentence reactions or single sticker)
+        stickers_list: List[Dict[str, Any]] = []
+        if stickers:
+            stickers_list.extend([s for s in stickers if s.get("path") and Path(s["path"]).exists()])
+        elif sticker_image and Path(sticker_image).exists():
+            stickers_list.append({
+                "path": sticker_image,
+                "start": sticker_start,
+                "duration": sticker_duration,
+                "position": sticker_position,
+                "size": 480,
+                "is_gif": Path(sticker_image).suffix.lower() == ".gif",
+            })
+
+        sticker_stream_indices: List[Tuple[int, Dict[str, Any]]] = []
+        for stk in stickers_list:
+            is_gif = bool(stk.get("is_gif")) or Path(stk["path"]).suffix.lower() == ".gif"
+            if is_gif:
+                cmd.extend(["-stream_loop", "-1", "-ignore_loop", "0", "-i", str(stk["path"])])
+            else:
+                cmd.extend(["-loop", "1", "-i", str(stk["path"])])
+            sticker_stream_indices.append((curr_input_idx, stk))
+            curr_input_idx += 1
+
+        # Collect all SFX cues to mix (multi-sfx sentence punchlines or single SFX)
+        sfx_list: List[Dict[str, Any]] = []
+        if sfx_cues:
+            sfx_list.extend([c for c in sfx_cues if c.get("path") and Path(c["path"]).exists()])
+        elif sfx_audio and Path(sfx_audio).exists():
+            sfx_list.append({
+                "path": sfx_audio,
+                "start": sticker_start,
+                "volume": sfx_volume,
+            })
+
+        sfx_stream_indices: List[Tuple[int, Dict[str, Any]]] = []
+        for cue in sfx_list:
+            cmd.extend(["-i", str(cue["path"])])
+            sfx_stream_indices.append((curr_input_idx, cue))
+            curr_input_idx += 1
+
         # Probe background video aspect ratio
-        bg_meta = get_video_metadata(background_video)
         bg_aspect = bg_meta["width"] / max(1, bg_meta["height"])
         is_horizontal = bg_aspect > 1.0
 
         # Build video filter graph
-        # Stream 0: Background video (stream_loop -1 to ensure infinite loop for duration)
-        # Stream 1: Voiceover audio
-        # Stream 2: Optional background music
         video_filters: List[str] = []
 
         if is_horizontal and reframe_style == "smart_blur":
-            # High-end production: 9:16 blurred background + centered crisp original
             vf_blur = (
-                f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=25:5[bg]; "
+                f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{h}:(in_w-{w})/2:(in_h-{h})/2,boxblur=28:6[bg]; "
                 f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg]; "
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2[vbase]"
+                f"[bg][fg]overlay=(W-w)/2:490[vbase]"
             )
             video_filters.append(vf_blur)
             base_label = "[vbase]"
         else:
-            # Center crop to 9:16
             vf_crop = (
                 f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
                 f"crop={w}:{h}:(in_w-{w})/2:(in_h-{h})/2[vbase]"
             )
             video_filters.append(vf_crop)
             base_label = "[vbase]"
+
+        # Overlay Meme Stickers & Animated GIFs
+        pos_map = {
+            "top_center": f"(W-w)/2:{int(h * 0.11)}",
+            "center": f"(W-w)/2:{int(h * 0.30)}",
+            "top_right": f"W-w-60:{int(h * 0.11)}",
+            "bottom_right": f"W-w-60:H-h-{int(h * 0.22)}",
+            "top_left": f"60:{int(h * 0.11)}",
+        }
+        for idx, (stk_stream_idx, stk) in enumerate(sticker_stream_indices):
+            custom_sz = int(stk.get("size") or 480)
+            w_stk = min(custom_sz, w - 80)
+            t_st = max(0.0, float(stk.get("start", 0.0)))
+            stk_dur = max(0.25, float(stk.get("duration", 1.4)))
+            t_en = min(duration, t_st + stk_dur)
+            active_dur = max(0.15, t_en - t_st)
+            fade_in_d = min(0.08, max(0.03, active_dur * 0.08))
+            fade_out_d = min(0.09, max(0.04, active_dur * 0.12))
+            t_out_st = max(t_st + fade_in_d, t_en - fade_out_d)
+
+            pos_xy = pos_map.get(stk.get("position", "top_center"), pos_map["top_center"])
+            x_expr, y_expr = pos_xy.split(":")
+
+            v_next_label = f"[vstk_{idx}]"
+            is_gif = bool(stk.get("is_gif")) or Path(stk["path"]).suffix.lower() == ".gif"
+            pts_prefix = _build_gif_pts_prefix(stk["path"], t_st, active_dur) if is_gif else ""
+            stk_filter = (
+                f"[{stk_stream_idx}:v]{pts_prefix}scale={w_stk}:-1,format=rgba,"
+                f"fade=t=in:st={t_st:.2f}:d={fade_in_d:.2f}:alpha=1,"
+                f"fade=t=out:st={t_out_st:.2f}:d={fade_out_d:.2f}:alpha=1[stk_scaled_{idx}]; "
+                f"{base_label}[stk_scaled_{idx}]overlay=x='{x_expr}':y='{y_expr}':eof_action=repeat:enable='between(t,{t_st:.2f},{t_en:.2f})'{v_next_label}"
+            )
+            video_filters.append(stk_filter)
+            base_label = v_next_label
 
         # Add subtitles overlay if ASS file is present
         if subtitles_ass and Path(subtitles_ass).exists():
@@ -173,35 +457,27 @@ class VideoProcessor:
 
         # Build audio filter graph
         audio_filters: List[str] = []
-        has_music = bool(music_audio and Path(music_audio).exists())
+        audio_mix_inputs: List[str] = []
 
-        if has_music:
-            # Voiceover normalized, music volume ducked beneath voice (-18dB), robustly resampled
-            af = (
-                "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11[voice]; "
-                "[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.12[music]; "
-                "[voice][music]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-            )
-            audio_filters.append(af)
-            final_alabel = "[aout]"
-        else:
-            af = "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
-            audio_filters.append(af)
-            final_alabel = "[aout]"
+        vol = max(0.0, min(1.0, float(music_volume)))
+
+        if voice_stream:
+            audio_filters.append(f"{voice_stream}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-11:TP=-1.0:LRA=9[voice]")
+            audio_mix_inputs.append("[voice]")
+
+        if music_stream and vol > 0.0:
+            audio_filters.append(f"{music_stream}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={vol:.2f}[music]")
+            audio_mix_inputs.append("[music]")
+
+        sfx_filters, sfx_labels = _build_sfx_filter_chains(sfx_stream_indices)
+        audio_filters.extend(sfx_filters)
+        audio_mix_inputs.extend(sfx_labels)
+
+        mix_filters, final_alabel = _build_final_audio_mix(audio_mix_inputs, duration)
+        audio_filters.extend(mix_filters)
+
 
         complex_filter = "; ".join(video_filters + audio_filters)
-
-        # Assemble full FFmpeg command
-        cmd = [
-            self.ffmpeg_bin,
-            "-y",
-            "-stream_loop", "-1",
-            "-i", str(background_video),
-            "-i", str(voiceover_audio),
-        ]
-
-        if has_music:
-            cmd.extend(["-stream_loop", "-1", "-i", str(music_audio)])
 
         cmd.extend([
             "-filter_complex", complex_filter,
@@ -260,9 +536,19 @@ class VideoProcessor:
         output_path: str | Path = "clip.mp4",
         music_audio: Optional[str | Path] = None,
         quality: str = "1080p",
+        reframe_style: str = "crop_fill",  # "crop_fill" (Full 9:16) | "smart_blur" (Cinematic Backdrop)
+        music_volume: float = 0.60,
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        sticker_image: Optional[str | Path] = None,
+        sticker_start: float = 0.0,
+        sticker_duration: float = 3.0,
+        sticker_position: str = "top_center",
+        sfx_audio: Optional[str | Path] = None,
+        sfx_volume: float = 1.0,
+        stickers: Optional[List[Dict[str, Any]]] = None,
+        sfx_cues: Optional[List[Dict[str, Any]]] = None,
     ) -> Path:
-        """Extract and format a streamer clip segment into vertical 9:16."""
+        """Extract and format a streamer clip segment into vertical 9:16 with optional stickers and SFX."""
         if progress_callback:
             progress_callback(0.2, "Clipping and reframing streamer segment...")
 
@@ -278,13 +564,112 @@ class VideoProcessor:
         has_src_audio = meta.get("has_audio", True)
         has_music = bool(music_audio and Path(music_audio).exists())
 
-        # Smart blur background + centered crisp video
-        video_filters: List[str] = [
-            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=25:5[bg]",
-            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg]",
-            "[bg][fg]overlay=(W-w)/2:(H-h)/2[vbase]",
+        cmd = [
+            self.ffmpeg_bin,
+            "-y",
+            "-ss", f"{start_time:.3f}",
+            "-t", f"{duration:.3f}",
+            "-i", str(source_video),
         ]
+        curr_in_idx = 1
+
+        if has_music:
+            cmd.extend(["-stream_loop", "-1", "-i", str(music_audio)])
+            music_stream_idx = curr_in_idx
+            curr_in_idx += 1
+        else:
+            music_stream_idx = None
+
+        # Collect all stickers to overlay (multi-sticker sentence reactions or single sticker)
+        stickers_list: List[Dict[str, Any]] = []
+        if stickers:
+            stickers_list.extend([s for s in stickers if s.get("path") and Path(s["path"]).exists()])
+        elif sticker_image and Path(sticker_image).exists():
+            stickers_list.append({
+                "path": sticker_image,
+                "start": sticker_start,
+                "duration": sticker_duration,
+                "position": sticker_position,
+                "size": 480,
+                "is_gif": Path(sticker_image).suffix.lower() == ".gif",
+            })
+
+        sticker_stream_indices: List[Tuple[int, Dict[str, Any]]] = []
+        for stk in stickers_list:
+            is_gif = bool(stk.get("is_gif")) or Path(stk["path"]).suffix.lower() == ".gif"
+            if is_gif:
+                cmd.extend(["-stream_loop", "-1", "-ignore_loop", "0", "-i", str(stk["path"])])
+            else:
+                cmd.extend(["-loop", "1", "-i", str(stk["path"])])
+            sticker_stream_indices.append((curr_in_idx, stk))
+            curr_in_idx += 1
+
+        # Collect all SFX cues to mix (multi-sfx sentence punchlines or single SFX)
+        sfx_list: List[Dict[str, Any]] = []
+        if sfx_cues:
+            sfx_list.extend([c for c in sfx_cues if c.get("path") and Path(c["path"]).exists()])
+        elif sfx_audio and Path(sfx_audio).exists():
+            sfx_list.append({
+                "path": sfx_audio,
+                "start": sticker_start,
+                "volume": sfx_volume,
+            })
+
+        sfx_stream_indices: List[Tuple[int, Dict[str, Any]]] = []
+        for cue in sfx_list:
+            cmd.extend(["-i", str(cue["path"])])
+            sfx_stream_indices.append((curr_in_idx, cue))
+            curr_in_idx += 1
+
+        aspect = meta["width"] / max(1, meta["height"])
+        is_horizontal = aspect > 1.0
+
+        video_filters: List[str] = []
+        if is_horizontal and reframe_style == "smart_blur":
+            video_filters.extend([
+                f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:(in_w-{w})/2:(in_h-{h})/2,boxblur=28:6[bg]",
+                f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease[fg]",
+                f"[bg][fg]overlay=(W-w)/2:490[vbase]",
+            ])
+        else:
+            video_filters.append(
+                f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:(in_w-{w})/2:(in_h-{h})/2[vbase]"
+            )
         base_vlabel = "[vbase]"
+
+        # Overlay Meme Stickers & Animated GIFs
+        pos_map = {
+            "top_center": f"(W-w)/2:{int(h * 0.11)}",
+            "center": f"(W-w)/2:{int(h * 0.30)}",
+            "top_right": f"W-w-60:{int(h * 0.11)}",
+            "bottom_right": f"W-w-60:H-h-{int(h * 0.22)}",
+            "top_left": f"60:{int(h * 0.11)}",
+        }
+        for idx, (stk_stream_idx, stk) in enumerate(sticker_stream_indices):
+            custom_sz = int(stk.get("size") or 480)
+            w_stk = min(custom_sz, w - 80)
+            t_st = max(0.0, float(stk.get("start", 0.0)))
+            stk_dur = max(0.25, float(stk.get("duration", 1.4)))
+            t_en = min(duration, t_st + stk_dur)
+            active_dur = max(0.15, t_en - t_st)
+            fade_in_d = min(0.08, max(0.03, active_dur * 0.08))
+            fade_out_d = min(0.09, max(0.04, active_dur * 0.12))
+            t_out_st = max(t_st + fade_in_d, t_en - fade_out_d)
+
+            pos_xy = pos_map.get(stk.get("position", "top_center"), pos_map["top_center"])
+            x_expr, y_expr = pos_xy.split(":")
+
+            v_next_label = f"[vstk_{idx}]"
+            is_gif = bool(stk.get("is_gif")) or Path(stk["path"]).suffix.lower() == ".gif"
+            pts_prefix = _build_gif_pts_prefix(stk["path"], t_st, active_dur) if is_gif else ""
+            stk_filter = (
+                f"[{stk_stream_idx}:v]{pts_prefix}scale={w_stk}:-1,format=rgba,"
+                f"fade=t=in:st={t_st:.2f}:d={fade_in_d:.2f}:alpha=1,"
+                f"fade=t=out:st={t_out_st:.2f}:d={fade_out_d:.2f}:alpha=1[stk_scaled_{idx}]; "
+                f"{base_vlabel}[stk_scaled_{idx}]overlay=x='{x_expr}':y='{y_expr}':eof_action=repeat:enable='between(t,{t_st:.2f},{t_en:.2f})'{v_next_label}"
+            )
+            video_filters.append(stk_filter)
+            base_vlabel = v_next_label
 
         if subtitles_ass and Path(subtitles_ass).exists():
             escaped_ass = escape_ffmpeg_filter_path(subtitles_ass)
@@ -295,38 +680,32 @@ class VideoProcessor:
 
         # Audio filters
         audio_filters: List[str] = []
-        if has_src_audio and has_music:
-            af = (
-                "[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11[orig]; "
-                "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.10[bgm]; "
-                "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-            )
-            audio_filters.append(af)
-        elif has_src_audio:
-            audio_filters.append("[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
-        elif has_music:
-            audio_filters.append("[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.8[aout]")
-        else:
-            # Generate silent audio if neither source audio nor music is present
-            audio_filters.append(f"aevalsrc=0:d={duration:.3f}:s=44100:c=stereo[aout]")
+        audio_mix_inputs: List[str] = []
+
+        if has_src_audio:
+            audio_filters.append("[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,loudnorm=I=-11:TP=-1.0:LRA=9[orig]")
+            audio_mix_inputs.append("[orig]")
+
+        if has_music and music_stream_idx is not None:
+            vol = max(0.0, min(1.0, float(music_volume)))
+            if vol > 0.0:
+                audio_filters.append(f"[{music_stream_idx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={vol:.2f}[bgm]")
+                audio_mix_inputs.append("[bgm]")
+
+        sfx_filters, sfx_labels = _build_sfx_filter_chains(sfx_stream_indices)
+        audio_filters.extend(sfx_filters)
+        audio_mix_inputs.extend(sfx_labels)
+
+        mix_filters, final_alabel = _build_final_audio_mix(audio_mix_inputs, duration)
+        audio_filters.extend(mix_filters)
 
         complex_filter = "; ".join(video_filters + audio_filters)
-
-        cmd = [
-            self.ffmpeg_bin,
-            "-y",
-            "-ss", f"{start_time:.3f}",
-            "-t", f"{duration:.3f}",
-            "-i", str(source_video),
-        ]
-
-        if has_music:
-            cmd.extend(["-stream_loop", "-1", "-i", str(music_audio)])
 
         cmd.extend([
             "-filter_complex", complex_filter,
             "-map", final_vlabel,
-            "-map", "[aout]",
+            "-map", final_alabel,
+            "-t", f"{duration:.3f}",
             "-c:v", "libx264",
             "-preset", preset.preset,
             "-crf", str(preset.crf),

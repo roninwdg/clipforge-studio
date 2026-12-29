@@ -39,11 +39,33 @@ class CreateJobRequest(BaseModel):
     target_duration: int = Field(default=30, description="Video duration in seconds (15-60).")
     voice_id: str = Field(default="en-US-ChristopherNeural", description="AI voice identifier.")
     caption_style: str = Field(default="mrbeast", description="Caption preset: mrbeast, bold_white, cyberpunk, boxed.")
+    reframe_style: str = Field(default="crop_fill", description="16:9 to 9:16 reframing: 'crop_fill' (Edge-to-edge 9:16) or 'smart_blur' (Cinematic Backdrop)")
     background_id: Optional[str] = Field(default=None, description="Background video filename or user upload path.")
     music_track: Optional[str] = Field(default="none", description="Background music filename, user upload, or 'none'.")
-    music_volume: float = Field(default=0.12, description="Background audio volume (0.0 to 1.0).")
+    music_volume: float = Field(default=0.60, description="Background audio volume (0.0 to 1.0).")
     privacy_status: str = Field(default="private", description="YouTube upload privacy: private, unlisted, public.")
     auto_publish: bool = Field(default=False, description="Automatically upload to YouTube once rendered.")
+    publish_at: Optional[str] = Field(default=None, description="ISO 8601 UTC timestamp for scheduled YouTube release.")
+
+    # Meme Stickers & Sound Effects (Reactions)
+    enable_sticker: bool = Field(default=False, description="Enable meme sticker overlay.")
+    sticker_id: Optional[str] = Field(default=None, description="Meme sticker identifier or custom picture filename.")
+    sticker_timing: str = Field(default="hook_and_sentence_ending", description="One of: 'hook_and_sentence_ending', 'sentence_ending', 'hook_and_sentence_ending_alt', 'sentence_ending_alt', 'punchlines_only', 'beginning', 'first_5s', 'custom'.")
+    sticker_cycle: bool = Field(default=True, description="Cycle through different meme stickers throughout video.")
+    sticker_start: float = Field(default=0.0, description="Start time in seconds for sticker.")
+    sticker_duration: float = Field(default=1.4, description="Display duration in seconds for sticker.")
+    sticker_position: str = Field(default="top_center", description="'top_center', 'center', 'top_right', 'bottom_right', 'top_left'.")
+    sticker_size: int = Field(default=480, description="Sticker display size in pixels (360-560).")
+    enable_opening_sticker: bool = Field(default=False, description="Enable dedicated opening sticker at 0.0s.")
+    opening_sticker_id: Optional[str] = Field(default=None, description="Opening sticker filename or one-time temp filename.")
+    opening_sticker_one_time: bool = Field(default=False, description="Delete opening sticker after this job finishes.")
+    opening_sticker_duration: float = Field(default=1.0, description="Display duration in seconds for opening sticker.")
+    opening_sticker_position: str = Field(default="top_center", description="Opening sticker screen placement.")
+    enable_sfx: bool = Field(default=True, description="Enable sound effect cues.")
+    sfx_id: Optional[str] = Field(default="vine_boom.mp3", description="Accompanying sound effect or 'none'.")
+    sfx_category: str = Field(default="viral", description="SFX category: 'comedic', 'dramatic', 'cartoon', 'reactions', 'viral', 'all'.")
+    sfx_cycle: bool = Field(default=True, description="Cycle through different SFX cues at sentence endings.")
+    sfx_volume: float = Field(default=1.0, description="Sound effect volume level.")
 
     @field_validator("mode")
     @classmethod
@@ -83,9 +105,37 @@ class SelectedClipSpec(BaseModel):
     end_time: float
     title: Optional[str] = None
     caption_style: str = "mrbeast"
+    reframe_style: str = "crop_fill"
     music_track: Optional[str] = "none"
+    music_volume: float = 0.60
     auto_publish: bool = False
+    publish_at: Optional[str] = None
     privacy_status: str = "private"
+    enable_sticker: bool = False
+    sticker_id: Optional[str] = None
+    sticker_timing: str = "hook_and_sentence_ending"
+    sticker_cycle: bool = True
+    sticker_start: float = 0.0
+    sticker_duration: float = 1.4
+    sticker_position: str = "top_center"
+    sticker_size: int = 480
+    enable_opening_sticker: bool = False
+    opening_sticker_id: Optional[str] = None
+    opening_sticker_one_time: bool = False
+    opening_sticker_duration: float = 1.0
+    opening_sticker_position: str = "top_center"
+    enable_sfx: bool = True
+    sfx_id: Optional[str] = "vine_boom.mp3"
+    sfx_category: str = "viral"
+    sfx_cycle: bool = True
+    sfx_volume: float = 1.0
+
+
+class ImportPinterestMemeRequest(BaseModel):
+    """Payload to resolve and import a Pinterest meme image or animated GIF into the library."""
+    url: str
+    name: Optional[str] = None
+    fallback_url: Optional[str] = None
 
 
 class GenerateVODClipsRequest(BaseModel):
@@ -101,6 +151,7 @@ class PublishJobRequest(BaseModel):
     description: Optional[str] = None
     tags: Optional[str] = None
     privacy_status: Optional[str] = "private"
+    publish_at: Optional[str] = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -123,16 +174,16 @@ class SettingsUpdateRequest(BaseModel):
 class YouTubeAuthRequest(BaseModel):
     """Request to generate OAuth consent URL."""
 
-    client_id: str
-    client_secret: str
+    client_id: Optional[str] = ""
+    client_secret: Optional[str] = ""
     redirect_uri: str
 
 
 class YouTubeCallbackRequest(BaseModel):
     """OAuth callback authorization code exchange."""
 
-    client_id: str
-    client_secret: str
+    client_id: Optional[str] = ""
+    client_secret: Optional[str] = ""
     redirect_uri: str
     code: str
     state: Optional[str] = None

@@ -20,15 +20,20 @@ data/
 *.srt
 *.vtt
 
-# SQLite databases
+# SQLite databases & logs
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+*.log
 
-# Binaries
-bin/ffmpeg.exe
-bin/ffprobe.exe
-bin/yt-dlp.exe
+# Binaries & vendored sources
+bin/*.exe
+ffmpeg/
+
+# Machine-specific Windows task config
+ShortsStudio_AutoStart_Task.xml
 
 # OS and IDE files
 .DS_Store

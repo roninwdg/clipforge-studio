@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -285,9 +286,11 @@ class YouTubeService:
         tags: str = "",
         privacy_status: str = "private",
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        publish_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Upload a completed vertical MP4 to YouTube Shorts using resumable upload.
+        Supports instant publishing (private/unlisted/public) or scheduled release (publishAt).
         Prevents duplicate uploads of the same job.
         """
         # 1. Duplicate check
@@ -301,6 +304,8 @@ class YouTubeService:
                 "success": True,
                 "video_id": prev["youtube_video_id"],
                 "video_url": prev["youtube_video_url"],
+                "scheduled": bool(prev.get("scheduled_at")),
+                "scheduled_at": prev.get("scheduled_at", ""),
                 "duplicate_prevented": True,
             }
 
@@ -324,27 +329,52 @@ class YouTubeService:
         if not video_file.exists():
             raise FileNotFoundError(f"Video file to upload not found: {video_path}")
 
-        # Ensure #Shorts is in title or description
-        upload_title = title.strip()
-        if "#shorts" not in upload_title.lower() and len(upload_title) <= 90:
-            upload_title = f"{upload_title} #Shorts"
-        upload_title = upload_title[:100]
+        # Ensure title has around 3-4 hashtags within strictly <= 100 characters
+        from backend.ai_metadata import format_shorts_title
+        clean_desc = re.sub(r"(?i)\n*Footage\s*/\s*Source\s*Attribution:[^\n]*", "", description)
+        clean_desc = re.sub(r"(?i)\n*License:[^\n]*", "", clean_desc).strip()
+        clean_desc = re.sub(r"(?i)Subscribe for daily vertical shorts!?\s*", "", clean_desc).strip()
+
+        # Keep description short and punchy (1-2 sentence hook + clean hashtags)
+        desc_paragraphs = [p.strip() for p in clean_desc.split("\n\n") if p.strip()]
+        if len(desc_paragraphs) > 2:
+            hook_part = desc_paragraphs[0]
+            tag_part = desc_paragraphs[-1] if "#" in desc_paragraphs[-1] else ""
+            clean_desc = f"{hook_part}\n\n{tag_part}".strip() if tag_part else hook_part
+
+        job_mode = ""
+        if db:
+            try:
+                job_obj = db.get_job(job_id)
+                if job_obj:
+                    job_mode = job_obj.get("mode", "")
+            except Exception:
+                pass
+
+        upload_title = format_shorts_title(title, content_text=f"{title} {clean_desc}", mode=job_mode)
 
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         if "Shorts" not in tag_list:
             tag_list.append("Shorts")
 
+        status_body: Dict[str, Any] = {
+            "selfDeclaredMadeForKids": False,
+        }
+        if publish_at:
+            # YouTube API mandates privacyStatus must be 'private' when publishAt schedule is set
+            status_body["privacyStatus"] = "private"
+            status_body["publishAt"] = publish_at
+        else:
+            status_body["privacyStatus"] = privacy_status
+
         body = {
             "snippet": {
                 "title": upload_title,
-                "description": description[:5000],
+                "description": clean_desc[:5000],
                 "tags": tag_list[:25],
                 "categoryId": "24",  # Entertainment
             },
-            "status": {
-                "privacyStatus": privacy_status,
-                "selfDeclaredMadeForKids": False,
-            },
+            "status": status_body,
         }
 
         if progress_callback:
@@ -402,15 +432,17 @@ class YouTubeService:
             youtube_video_id=video_id,
             youtube_video_url=video_url,
             title=upload_title,
-            privacy_status=privacy_status,
+            privacy_status=privacy_status if not publish_at else f"scheduled ({publish_at})",
             status="success",
+            scheduled_at=publish_at or "",
         )
 
+        pub_message = f"Scheduled for YouTube release ({publish_at})" if publish_at else f"Published to YouTube ({privacy_status})"
         # Update job record
         db.update_job(job_id, {
             "status": "published",
             "progress": 1.0,
-            "message": f"Published to YouTube ({privacy_status})",
+            "message": pub_message,
             "youtube_video_id": video_id,
             "youtube_video_url": video_url,
         })
@@ -422,5 +454,7 @@ class YouTubeService:
             "success": True,
             "video_id": video_id,
             "video_url": video_url,
+            "scheduled": bool(publish_at),
+            "scheduled_at": publish_at,
             "duplicate_prevented": False,
         }

@@ -43,11 +43,12 @@ Designed from the ground up to **run locally on Windows with zero required ongoi
 Open PowerShell or Command Prompt, navigate to the project directory, and run:
 
 ```powershell
-cd "C:\Users\rohin\Downloads\Gemini coding projects\ClipForge"
+git clone https://github.com/roninwdg/clipforge-studio.git
+cd clipforge-studio
 pip install -r requirements.txt
 ```
 
-> **Note on FFmpeg**: ClipForge comes pre-configured with a standalone FFmpeg binary in the `bin/` folder supporting `libass` and `libx264`. If `bin/ffmpeg.exe` is absent, the system will automatically search your system PATH and the `imageio_ffmpeg` fallback package.
+> **Note on FFmpeg**: Place a standalone `ffmpeg.exe` (with `libass` and `libx264` support) in `bin/`, or install FFmpeg on your system `PATH`. If `bin/ffmpeg.exe` is absent, the application automatically searches your system `PATH` and the `imageio_ffmpeg` fallback package.
 
 ---
 
